@@ -230,17 +230,17 @@ class Game:
                 pass
         return out
 
-    def is_kio_active_threat(self, sh):
-        """True se la nave di Kio è attiva (non relitto <=1 HP e non in ritirata sotto metà vita)."""
+    def is_kio_active_threat(self, sh, allow_wounded=False):
+        """True se la nave di Kio è attiva (non relitto <=1 HP; se `allow_wounded=False` esclude ritirate sotto metà vita)."""
         hp = sh.get("hp")
         hull = sh.get("hull")
         if hp is not None and hp <= 1:
             return False
-        if hp is not None and hull and hp < hull / 2:
+        if not allow_wounded and hp is not None and hull and hp < hull / 2:
             return False
         return True
 
-    def wait_arrival(self, watch_kio=False, track_ship_id=None, track_node=None):
+    def wait_arrival(self, watch_kio=False, track_ship_id=None, track_node=None, track_wounded=False):
         """Attende la fine del viaggio; durante un'intercettazione interrompe se Kio cambia rotta o va KO."""
         del watch_kio  # mantenuto solo per compatibilità firma
         last_end = 0
@@ -268,7 +268,7 @@ class Game:
                 except ApiError:
                     sh = next((x for x in self.visible_ships() if x.get("id") == track_ship_id), None)
                 if sh:
-                    if not self.is_kio_active_threat(sh):
+                    if not self.is_kio_active_threat(sh, allow_wounded=track_wounded):
                         log.info("Nave Kio #%s ora fuori combattimento (hp=%s/%s): torno alle conquiste!",
                                  track_ship_id, sh.get("hp"), sh.get("hull"))
                         return s
@@ -353,7 +353,7 @@ class Game:
             w = self.attack_wait_secs()
             if w <= 0:
                 return True
-            if self.stamina_wait_hook and w > 60 and self.stamina_wait_hook():
+            if self.stamina_wait_hook and w > 10 and self.stamina_wait_hook():
                 return False
             if not logged:
                 log.info("Attendo ricarica stamina/batteria per attacco (~%.0fs)...", w)

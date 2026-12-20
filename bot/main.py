@@ -339,10 +339,10 @@ def est_travel_secs(cost, ship, with_hop_risk=False):
 
 
 def go(game, node, saved_wps=None, desired_wps=None, reoptimize=False, watch_kio=False,
-       track_ship_id=None, track_node=None, protected_wps=()):
+       track_ship_id=None, track_node=None, protected_wps=(), track_wounded=False):
     s = game.ship()
     here = s["current_node_id"]
-    if here != node and saved_wps and s.get("energy", 0) >= 200:
+    if here != node and saved_wps and s.get("energy", 0) >= 200 and (s.get("hp") or 0) > 1:
         direct_pair = path_costs(game, here).get(node, (1e18, 0))
         direct_secs = est_travel_secs(direct_pair, s, with_hop_risk=True)
         wait_cd = max(0.0, (s.get("jump_cooldown_until") or 0) - time.time())
@@ -394,7 +394,8 @@ def go(game, node, saved_wps=None, desired_wps=None, reoptimize=False, watch_kio
             r = game.move(node)
             log.info("Move -> %s (hops %s, ETA %ss)", node, r["hops"], r["total_eta_seconds"])
         arr = game.wait_arrival(watch_kio=watch_kio, track_ship_id=track_ship_id,
-                                track_node=track_node if track_node is not None else node)
+                                track_node=track_node if track_node is not None else node,
+                                track_wounded=track_wounded)
         if arr.get("current_node_id") != node or arr.get("next_hop_node_id") is not None:
             return False
     if desired_wps and saved_wps is not None:
@@ -1175,6 +1176,158 @@ def raid_kio_loot(game, saved_wps, *, desired_wps=None, protected_wps=(), thresh
     return True
 
 
+def _kio_alive_targets(game, sancts):
+    """Navi di Kio vive (hp > 1) fuori dai santuari e non ignorate."""
+    out = []
+    for sh in game.kio_ships():
+        hp = sh.get("hp")
+        if hp is None or hp <= 1:
+            continue
+        node = sh.get("next_hop_node_id") or sh.get("current_node_id")
+        if node is None or node in sancts:
+            continue
+        if _is_kio_target_ignored(game, sh.get("id"), node):
+            continue
+        out.append((sh, node))
+    return out
+
+
+def has_priority_kio_hunt(game, sancts):
+    """True se Kio ha almeno una nave attiva >1 HP (es. 6000 HP) da abbattere prioritariamente."""
+    return bool(_kio_alive_targets(game, sancts))
+
+
+def hunt_kio_6000(game, saved_wps, nav_wps, sources, *, desired_wps=None, protected_wps=(), max_attempts=4):
+    """Dà priorità massima ad abbattere Kio (>1 HP), ricaricando/riparando sulle fonti e riattaccando finché serve."""
+    sancts = game.sanctuaries()
+    for _ in range(max_attempts):
+        targets = _kio_alive_targets(game, sancts)
+        if not targets:
+            return True
+        s_now = game.ship()
+        here = s_now["current_node_id"]
+        pc = path_costs(game, here)
+        targets.sort(key=lambda item: pc.get(item[1], (1e18, 0))[0])
+        target_sh, node = targets[0]
+        sid = target_sh["id"]
+
+        if s_now["hp"] < s_now["hull"]:
+            game.repair()
+            s_now = game.ship()
+        gray_now = game.ship_gray()
+        target_hp = target_sh.get("hp") or s_now["hull"]
+        min_fight_gray = (
+            min(s_now["hold"] * 0.5, max(s_now["hull"] * 2, 12000))
+            if target_hp >= s_now["hull"] * 0.5
+            else s_now["hull"]
+        )
+        need_refill = (s_now["hp"] < s_now["hull"]) or (gray_now < min_fight_gray and here != node)
+        if need_refill:
+            non_empty = [src for src in (sources or ()) if game.planet_inventory_gray(src) > 0]
+            if non_empty:
+                src_wps = nav_wps if (s_now.get("hp") or 0) > 1 else None
+                tour_src, _, _ = plan_tour(game, here, non_empty, saved_wps=src_wps, ship=s_now)
+                src = tour_src[0]
+                log.info("Caccia prioritaria Kio (hp=%s): vado a ricaricare/riparare @ %s (gray=%s, hp=%s/%s)",
+                         target_hp, src, gray_now, s_now["hp"], s_now["hull"])
+                if go(game, src, src_wps, desired_wps=None, reoptimize=False):
+                    game.load_gray(src)
+                    if game.ship()["hp"] < game.ship()["hull"]:
+                        game.repair()
+                        game.load_gray(src)
+                s_now = game.ship()
+                if s_now["hp"] <= 1 or (s_now["hp"] < s_now["hull"] and not game.repair()):
+                    log.warning("Impossibile riparare per continuare caccia a Kio (fonti insufficienti)")
+                    return False
+                continue
+            if s_now["hp"] <= 1 or not game.repair():
+                log.warning("Nessuna fonte grey per riparare e riattaccare Kio")
+                return False
+
+        log.info("Caccia prioritaria Kio %s (hp=%s/%s) -> nodo %s!",
+                 target_sh.get("name") or sid, target_sh.get("hp"), target_sh.get("hull"), node)
+        arrived = go(game, node, saved_wps, desired_wps=desired_wps, reoptimize=False,
+                     track_ship_id=sid, protected_wps=protected_wps, track_wounded=True)
+        if not arrived:
+            continue
+
+        land_deadline = time.time() + 150.0
+        while time.time() < land_deadline:
+            try:
+                sh_now = game.c.get(f"/api/ships/{sid}")
+            except ApiError:
+                vis_now = [sh for sh in game.visible_ships() if sh.get("id") == sid]
+                sh_now = vis_now[0] if vis_now else None
+            if not sh_now or not game.is_kio_active_threat(sh_now, allow_wounded=True):
+                break
+            if sh_now.get("current_node_id") == node and sh_now.get("next_hop_node_id") is None:
+                break
+            if sh_now.get("next_hop_node_id") != node:
+                break
+            rem = max(0, int((sh_now.get("arrival_epoch_seconds") or 0) - time.time()))
+            if rem > 150.0:
+                break
+            time.sleep(3 if rem == 0 else min(rem + 2, 15))
+
+        need_refill_mid = False
+        for _ in range(6):
+            enemies = [
+                sh for sh in game.detected_ships(node)
+                if (sh.get("id") == sid or "mfnb" in (sh.get("name") or "").lower() or sh.get("owner_id") == KIO_OWNER_ID)
+                and (sh.get("hp") or 0) > 1
+            ]
+            if not enemies:
+                break
+            target = enemies[0]
+            s_cur = game.ship()
+            if s_cur["hp"] < s_cur["hull"] and not game.repair():
+                log.info("Serve ricarica palle per riparare (%s/%s HP) e riattaccare Kio!", s_cur["hp"], s_cur["hull"])
+                need_refill_mid = True
+                break
+            try:
+                res = game.attack_ship(target["id"])
+            except ApiError as ae:
+                if "damaged" in ae.message.lower():
+                    if not game.repair():
+                        need_refill_mid = True
+                        break
+                    continue
+                game.kio_ignored_target[target["id"]] = (node, time.time() + 180)
+                return False
+
+            repaired = True
+            s_post = game.ship()
+            if s_post["hp"] < s_post["hull"]:
+                repaired = game.repair()
+
+            if res.get("attacker_wins"):
+                tid_key = str(target["id"])
+                game.kio_ball_tracker[tid_key] = {"balls": 0.0, "last_ts": time.time(), "last_hp": 1}
+                if hasattr(game, "_kio_disk_balls_snap"):
+                    game._kio_disk_balls_snap[tid_key] = 0.0
+                if isinstance(getattr(game, "c", None), Client):
+                    _save_kio_balls_cache(game.kio_ball_tracker)
+                if repaired and (game.ship().get("hp") or 0) > 1:
+                    for _ in range(2):
+                        try:
+                            lres = game.attack_ship(target["id"])
+                            if sum(x.get("quantity", 0) for x in (lres.get("loot") or [])) < 400:
+                                break
+                        except ApiError:
+                            break
+                log.info("MFNB #%s abbattuta su %s! Torno al giro", target["id"], node)
+                return True
+
+            if not repaired or (game.ship().get("hp") or 0) <= 1:
+                log.info("Round perso contro Kio (%s) e scorte insufficienti: vado a ricaricare per riattaccare!", node)
+                need_refill_mid = True
+                break
+            log.info("Round perso vs Kio su %s: riparato sul posto, riattacco subito!", node)
+        if need_refill_mid:
+            continue
+    return not _kio_alive_targets(game, sancts)
+
+
 def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioritize_djjeck=False, camp_kio=False):
     game.sync_galaxy_version()
     s = game.ship()
@@ -1259,10 +1412,25 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
     kio_loot_ratio = max(0.05, min(0.95, float(os.getenv("KIO_LOOT_THRESHOLD_RATIO", str(KIO_LOOT_THRESHOLD_RATIO)))))
     if camp_kio:
         update_kio_ball_counter(game)
-        game.stamina_wait_hook = lambda: has_kio_loot_raid(
-            game, game.ship(), game.ship()["current_node_id"], saved_wps, sancts,
-            threshold_ratio=kio_loot_ratio,
-        )
+        def _camp_wait_hook():
+            if has_priority_kio_hunt(game, sancts):
+                return True
+            if game.attack_wait_secs() > 60 and has_kio_loot_raid(
+                game, game.ship(), game.ship()["current_node_id"], saved_wps, sancts,
+                threshold_ratio=kio_loot_ratio,
+            ):
+                return True
+            return False
+        game.stamina_wait_hook = _camp_wait_hook
+        if has_priority_kio_hunt(game, sancts):
+            log.warning("Presidio Kio (--camp-kio): MFNB #134 viva (>1 HP)! Priorità assoluta ad abbatterla!")
+            ok_hunt = hunt_kio_6000(
+                game, saved_wps, nav_wps, sources,
+                desired_wps=protected_wps or None, protected_wps=protected_wps,
+            )
+            if not ok_hunt and (game.ship().get("hp") or 0) <= 1:
+                time.sleep(30)
+            return
         if kio_camp_wp is not None and kio_camp_wp not in saved_wps:
             log.info("Presidio Kio (--camp-kio): raggiungo e salvo waypoint dedicato %s", kio_camp_wp)
             go(game, kio_camp_wp, nav_wps, desired_wps=protected_wps,
@@ -1636,7 +1804,7 @@ def main():
     parser.add_argument("--prioritize-djjeck", action="store_true",
                         help="Dà priorità assoluta a conquistare tutti i pianeti di djjeck (red) prima di ogni altro target")
     parser.add_argument("--camp-kio", action="store_true",
-                        help="Dedica 1 waypoint su Kio e, nei cooldown stamina, le svuota la stiva quando supera il 50% delle palle di riparazione")
+                        help="Dedica 1 waypoint su Kio: priorità ad abbatterla se >1 HP (con ricarica e riattacco) e razzie stiva >50%% nei cooldown")
     args = parser.parse_args()
     if args.targets is None:
         args.targets = args.targets_pos or parse_targets(os.getenv("BOT_TARGETS", "yellow,kio"))
