@@ -22,7 +22,8 @@ from .client import ApiError, Client
 
 _WP_CACHE_FILE = Path(__file__).resolve().parent.parent / ".wp_cache.json"
 _KIO_BALLS_CACHE_FILE = Path(__file__).resolve().parent.parent / ".kio_balls_cache.json"
-KIO_LOOT_THRESHOLD_RATIO = float(os.getenv("KIO_LOOT_THRESHOLD_RATIO", "0.5"))
+KIO_LOOT_THRESHOLD_RATIO = float(os.getenv("KIO_LOOT_THRESHOLD_RATIO", "0.75"))
+KIO_LOOT_MAX_HITS = int(os.getenv("KIO_LOOT_MAX_HITS", "3"))
 
 load_dotenv()
 TARGET_COLORS = {"yellow", "white"}
@@ -1023,9 +1024,9 @@ def update_kio_ball_counter(game, now=None):
                 dep = sh.get("departure_epoch_seconds") or 0
                 elapsed = (now - dep) if (dep > 0 and now >= dep) else 0.0
                 if dep > 0 and elapsed < 14400:
-                    balls = min(repair_cost * 0.65, max(0.0, elapsed - 60.0) * rate)
+                    balls = min(repair_cost * 0.85, max(0.0, elapsed - 60.0) * rate)
                 elif rate > 0:
-                    balls = repair_cost * 0.51
+                    balls = repair_cost * 0.76
                 else:
                     balls = 0.0
             tracker[key] = {"balls": float(balls), "last_ts": now, "last_hp": int(hp or 0)}
@@ -1095,9 +1096,10 @@ def has_kio_loot_raid(game, ship, here, saved_wps, sancts, *, threshold_ratio=No
     ) is not None
 
 
-def raid_kio_loot(game, saved_wps, *, desired_wps=None, protected_wps=(), threshold_ratio=None):
-    """Durante il cooldown stamina raggiunge Kio a 1 HP con >50% palle e le svuota tutta la stiva gratis."""
+def raid_kio_loot(game, saved_wps, *, desired_wps=None, protected_wps=(), threshold_ratio=None, max_hits=None):
+    """Durante il cooldown stamina raggiunge Kio a 1 HP (>75% palle) ed esegue pochi colpi mirati (default 3)."""
     ratio = KIO_LOOT_THRESHOLD_RATIO if threshold_ratio is None else threshold_ratio
+    hits_cap = KIO_LOOT_MAX_HITS if max_hits is None else max(1, int(max_hits))
     sancts = game.sanctuaries()
     s_now = game.ship()
     here = s_now["current_node_id"]
@@ -1138,16 +1140,18 @@ def raid_kio_loot(game, saved_wps, *, desired_wps=None, protected_wps=(), thresh
             _save_kio_balls_cache(game.kio_ball_tracker)
         return False
 
-    game.ensure_loot_space(min_free=max(4000, min(int(est_balls) + 500, 12000)))
+    game.ensure_loot_space(min_free=max(3500, min(int(est_balls * 0.65) + 300, 6000)))
     total_looted = 0
     last_loot = 0
+    hits_done = 0
     drained = False
-    for _ in range(30):
+    for _ in range(hits_cap):
         try:
             res = game.attack_ship(target["id"])
         except ApiError as e:
             log.warning("Razzia Kio interrotta (%s)", e.message)
             break
+        hits_done += 1
         if not res.get("attacker_wins"):
             break
         loot_qty = sum(x.get("quantity", 0) for x in (res.get("loot") or []))
@@ -1171,8 +1175,8 @@ def raid_kio_loot(game, saved_wps, *, desired_wps=None, protected_wps=(), thresh
         game._kio_disk_balls_snap[tid_key] = rem_est
     if isinstance(getattr(game, "c", None), Client):
         _save_kio_balls_cache(game.kio_ball_tracker)
-    log.info("Razzia Kio completata su %s: rubate %d palle totali (stima residua ~%.0f)!",
-             node, total_looted, rem_est)
+    log.info("Razzia Kio completata su %s (%d colpi): rubate %d palle totali (stima residua ~%.0f)!",
+             node, hits_done, total_looted, rem_est)
     return True
 
 
@@ -1410,6 +1414,7 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
         else set()
     )
     kio_loot_ratio = max(0.05, min(0.95, float(os.getenv("KIO_LOOT_THRESHOLD_RATIO", str(KIO_LOOT_THRESHOLD_RATIO)))))
+    kio_loot_hits = max(1, int(os.getenv("KIO_LOOT_MAX_HITS", str(KIO_LOOT_MAX_HITS))))
     if camp_kio:
         update_kio_ball_counter(game)
         def _camp_wait_hook():
@@ -1567,7 +1572,7 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
         ):
             raid_kio_loot(
                 game, saved_wps, desired_wps=protected_wps or None,
-                protected_wps=protected_wps, threshold_ratio=kio_loot_ratio,
+                protected_wps=protected_wps, threshold_ratio=kio_loot_ratio, max_hits=kio_loot_hits,
             )
             return
         if reoptimize_wps and needed_wps:
@@ -1613,7 +1618,7 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
     ):
         raid_kio_loot(
             game, saved_wps, desired_wps=protected_wps or None,
-            protected_wps=protected_wps, threshold_ratio=kio_loot_ratio,
+            protected_wps=protected_wps, threshold_ratio=kio_loot_ratio, max_hits=kio_loot_hits,
         )
         return
     if not tour_nodes and "kio" in enabled and not camp_kio and has_fast_kio_intercept(
@@ -1804,7 +1809,7 @@ def main():
     parser.add_argument("--prioritize-djjeck", action="store_true",
                         help="Dà priorità assoluta a conquistare tutti i pianeti di djjeck (red) prima di ogni altro target")
     parser.add_argument("--camp-kio", action="store_true",
-                        help="Dedica 1 waypoint su Kio: priorità ad abbatterla se >1 HP (con ricarica e riattacco) e razzie stiva >50%% nei cooldown")
+                        help="Dedica 1 waypoint su Kio: abbattimento prioritario >1 HP (ricarica/riattacco) e razzia mirata da 3 colpi >75%% nei cooldown")
     args = parser.parse_args()
     if args.targets is None:
         args.targets = args.targets_pos or parse_targets(os.getenv("BOT_TARGETS", "yellow,kio"))
