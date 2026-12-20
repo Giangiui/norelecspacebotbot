@@ -35,9 +35,12 @@ stop = False
 
 
 def _sig(*_):
+    """Primo Ctrl+C (o SIGTERM): termina dopo l'azione corrente. Secondo: esce subito."""
     global stop
+    if stop:
+        raise KeyboardInterrupt
     stop = True
-    log.info("Arresto richiesto (Ctrl+C): termino dopo l'azione corrente")
+    log.info("Arresto richiesto (Ctrl+C): termino dopo l'azione corrente (di nuovo Ctrl+C per uscire subito)")
 
 
 DISTANCE_CDF_KNOTS = (
@@ -1825,35 +1828,39 @@ def main():
     game = Game(client)
     log.info("Loggato come %s (id %s), nave %s | target selezionati: %s | reoptimize_wp=%s | prioritize_djjeck=%s | camp_kio=%s",
              game.me["username"], game.player_id, game.ship_id, ",".join(args.targets), reopt, prio_djjeck, camp_kio)
-    if args.setup_waypoints:
-        saved = {w["node_id"] for w in game.waypoints()}
-        kio_ids = [nid for nid, o in game.ownership().items() if o == KIO_OWNER_ID] if camp_kio else []
-        kio_camp_wp = pick_kio_camp_waypoint(game, kio_ids, saved_wps=saved) if camp_kio else None
-        protected_wps = {kio_camp_wp} if kio_camp_wp is not None else set()
-        desired = compute_target_waypoints(
-            game, MAX_CUSTOM_WAYPOINTS, reoptimize=reopt,
-            fixed_custom=(kio_camp_wp,) if kio_camp_wp is not None else (),
-        )
-        nav_setup = saved - protected_wps
-        missing = [w for w in desired if w not in saved]
-        if missing:
-            tour_wp, _, _ = plan_tour(game, game.ship()["current_node_id"], missing, saved_wps=nav_setup, ship=game.ship())
-            log.info("Setup waypoint (%d mancanti): %s", len(tour_wp), tour_wp)
-            for wp in tour_wp:
-                if stop or (game.waypoint_limit_reached and not reopt and wp not in protected_wps):
-                    break
-                go(game, wp, nav_setup, desired, reoptimize=reopt, protected_wps=protected_wps)
-                saved = {w["node_id"] for w in game.waypoints()}
-                nav_setup = saved - protected_wps
-    while not stop:
-        try:
-            cycle(game, args.targets, reoptimize_wps=reopt, prioritize_djjeck=prio_djjeck, camp_kio=camp_kio)
-        except ApiError as e:
-            log.error("Errore API: %s — pausa 30s", e)
-            time.sleep(30)
-        except Exception:
-            log.exception("Errore inatteso — pausa 30s")
-            time.sleep(30)
+    try:
+        if args.setup_waypoints:
+            saved = {w["node_id"] for w in game.waypoints()}
+            kio_ids = [nid for nid, o in game.ownership().items() if o == KIO_OWNER_ID] if camp_kio else []
+            kio_camp_wp = pick_kio_camp_waypoint(game, kio_ids, saved_wps=saved) if camp_kio else None
+            protected_wps = {kio_camp_wp} if kio_camp_wp is not None else set()
+            desired = compute_target_waypoints(
+                game, MAX_CUSTOM_WAYPOINTS, reoptimize=reopt,
+                fixed_custom=(kio_camp_wp,) if kio_camp_wp is not None else (),
+            )
+            nav_setup = saved - protected_wps
+            missing = [w for w in desired if w not in saved]
+            if missing:
+                tour_wp, _, _ = plan_tour(game, game.ship()["current_node_id"], missing, saved_wps=nav_setup, ship=game.ship())
+                log.info("Setup waypoint (%d mancanti): %s", len(tour_wp), tour_wp)
+                for wp in tour_wp:
+                    if stop or (game.waypoint_limit_reached and not reopt and wp not in protected_wps):
+                        break
+                    go(game, wp, nav_setup, desired, reoptimize=reopt, protected_wps=protected_wps)
+                    saved = {w["node_id"] for w in game.waypoints()}
+                    nav_setup = saved - protected_wps
+        while not stop:
+            try:
+                cycle(game, args.targets, reoptimize_wps=reopt, prioritize_djjeck=prio_djjeck, camp_kio=camp_kio)
+            except ApiError as e:
+                log.error("Errore API: %s — pausa 30s", e)
+                time.sleep(30)
+            except Exception:
+                log.exception("Errore inatteso — pausa 30s")
+                time.sleep(30)
+    except KeyboardInterrupt:
+        log.info("Bot fermato subito")
+        return
     log.info("Bot terminato")
 
 

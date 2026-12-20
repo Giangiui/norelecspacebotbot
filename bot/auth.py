@@ -8,7 +8,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 load_dotenv()
-TOKEN_FILE = Path(__file__).resolve().parent.parent / ".token"
+TOKEN_DIR = Path(__file__).resolve().parent.parent
 
 
 def _exp(token):
@@ -31,8 +31,10 @@ class Auth:
             )
         self._token = None
         self.player = None
-        if TOKEN_FILE.exists():
-            self._token = TOKEN_FILE.read_text().strip()
+        # un token per account: con -u non si riusa mai quello di un altro giocatore
+        self.token_file = TOKEN_DIR / f".token-{self.username}"
+        if self.token_file.exists():
+            self._token = self.token_file.read_text().strip()
 
     def invalidate(self):
         self._token = None
@@ -48,6 +50,6 @@ class Auth:
             raise RuntimeError(f"Login fallito: HTTP {r.status_code} {r.text[:200]}")
         data = r.json()
         self._token, self.player = data["token"], data.get("player")
-        TOKEN_FILE.write_text(self._token)
-        os.chmod(TOKEN_FILE, 0o600)
+        self.token_file.write_text(self._token)
+        os.chmod(self.token_file, 0o600)
         return self._token
