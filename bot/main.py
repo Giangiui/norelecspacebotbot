@@ -459,6 +459,16 @@ def shortest_path_nodes(game, start, goal):
     return path
 
 
+def _kio_lv0_trap_nodes(game, kio_ids):
+    """Se Kio ha >=2 pianeti con almeno un lv>0 e uno lv==0, preserva quelli lv==0 come trappola capitale."""
+    if len(kio_ids) < 2 or os.getenv("KEEP_KIO_LV0_TRAP", "1").lower() in ("0", "false", "no"):
+        return set()
+    lv0 = {nid for nid in kio_ids if (game.planet(nid).get("level") or 0) == 0}
+    if lv0 and len(lv0) < len(kio_ids):
+        return lv0
+    return set()
+
+
 def conquer_on_route(game, pid, enabled):
     """Conquista un pianeta di passaggio durante un'intercettazione se valido e sicuro."""
     if not enabled or pid in game.skip or time.time() < game.skip_until.get(pid, 0):
@@ -473,6 +483,10 @@ def conquer_on_route(game, pid, enabled):
     kind = "kio" if owner == KIO_OWNER_ID else ("red" if ci == RED_INDEX else ("yellow" if ci == YELLOW_INDEX else ""))
     if not kind or kind not in enabled:
         return False
+    if kind == "kio":
+        kio_ids = [nid for nid, o in game.ownership().items() if o == KIO_OWNER_ID]
+        if pid in _kio_lv0_trap_nodes(game, kio_ids):
+            return False
     for sh in game.visible_ships():
         if sh.get("next_hop_node_id") is None and sh.get("current_node_id") == pid:
             if kind != "kio" or sh.get("owner_id") != KIO_OWNER_ID:
@@ -510,10 +524,11 @@ def _is_kio_target_ignored(game, ship_id, node):
 
 def _pick_kio_intercept_plan(game, ship, here, saved_wps, my_nodes, sancts, *,
                              allow_any_target=False, allow_ambush=None, max_direct_s=90.0,
-                             max_wp_s=75.0, kio_excl=None):
+                             max_wp_s=75.0, kio_excl=None, trap_nodes=None):
     """Restituisce (ship_kio, target_node, is_ambush, kio_rem, my_eta, kio_eta) se intercettabile velocemente."""
     if allow_ambush is None:
         allow_ambush = allow_any_target
+    trap_set = set(trap_nodes or ())
     candidates = [
         sh for sh in game.kio_ships()
         if game.is_kio_active_threat(sh)
@@ -551,13 +566,18 @@ def _pick_kio_intercept_plan(game, ship, here, saved_wps, my_nodes, sancts, *,
                     if c_my_eta <= cand_kio_eta + 25:
                         return (sh, cand_n, True, kio_rem, c_my_eta, cand_kio_eta)
         else:
-            if (allow_any_target or node in my_nodes) and fast_here and my_eta <= 35:
+            if node in trap_set and can_reach_kio_fast(
+                game, ship, here, node, saved_wps,
+                max_direct_s=max(max_direct_s, 120.0), max_wp_s=max(max_wp_s, 105.0),
+            ):
+                return (sh, node, False, 0.0, my_eta, 0.0)
+            if (allow_any_target or node in my_nodes) and fast_here and (allow_any_target or my_eta <= 35):
                 return (sh, node, False, 0.0, my_eta, 0.0)
     return None
 
 
 def intercept_kio(game, saved_wps, enabled=None, allow_any_target=False, max_direct_s=90.0,
-                  max_wp_s=75.0, max_chase=4):
+                  max_wp_s=75.0, max_chase=4, trap_nodes=None):
     """Intercetta gratis MFNB #134 solo quando è raggiungibile in fretta o c'è un jump vicino."""
     del enabled
     sancts = game.sanctuaries()
@@ -568,7 +588,8 @@ def intercept_kio(game, saved_wps, enabled=None, allow_any_target=False, max_dir
         here = s_now["current_node_id"]
         plan = _pick_kio_intercept_plan(
             game, s_now, here, saved_wps, my_nodes, sancts,
-            allow_any_target=allow_any_target, max_direct_s=max_direct_s, max_wp_s=max_wp_s, kio_excl=kio_excl,
+            allow_any_target=allow_any_target, max_direct_s=max_direct_s, max_wp_s=max_wp_s,
+            kio_excl=kio_excl, trap_nodes=trap_nodes,
         )
         if not plan:
             return True
@@ -620,6 +641,14 @@ def intercept_kio(game, saved_wps, enabled=None, allow_any_target=False, max_dir
         ]
         if enemies:
             ok = game.clear_kio_mfnb(node)
+            if ok:
+                for _ in range(2):
+                    try:
+                        lres = game.attack_ship(enemies[0]["id"])
+                        if sum(x.get("quantity", 0) for x in (lres.get("loot") or [])) < 400:
+                            break
+                    except ApiError:
+                        break
             s_after = game.ship()
             if s_after["hp"] < s_after["hull"]:
                 game.repair()
@@ -638,7 +667,7 @@ KIO_OWNER_ID = -3  # NPC Kio (owner_id=-3, qualsiasi colore sulla mappa)
 ALL_COLORS = ("white", "yellow", "red", "kio")
 
 
-def owner_color_index(game, owner_id, own):
+def owner_color_index(game, owner_id, own=None):
     """Colore come lo disegna la mappa del client: il client conosce solo il color_index
     dei MIEI pianeti (carica solo ?owner_id=<me>), quindi gli altri giocatori usano il
     colore di ripiego per id: palette[(id-1)%12] -> id 4, 16, 28... = giallo."""
@@ -868,11 +897,12 @@ def can_reach_kio_fast(game, ship, here, target_node, saved_wps, max_direct_s=90
 
 
 def has_fast_kio_intercept(game, ship, here, saved_wps, my_nodes, sanctuaries, *, allow_any_target=False,
-                           max_direct_s=90.0, max_wp_s=75.0):
+                           max_direct_s=90.0, max_wp_s=75.0, trap_nodes=None):
     """True se esiste un'astronave attiva di Kio intercettabile velocemente (senza perdere priorità conquiste)."""
     return _pick_kio_intercept_plan(
         game, ship, here, saved_wps, my_nodes, sanctuaries,
         allow_any_target=allow_any_target, max_direct_s=max_direct_s, max_wp_s=max_wp_s,
+        trap_nodes=trap_nodes,
     ) is not None
 
 
@@ -943,8 +973,17 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
 
     valid_targets = []
     kio_set = set(by_color["kio"])
+    kio_trap_lv0 = _kio_lv0_trap_nodes(game, by_color["kio"])
+    kio_all_lv0 = (
+        {nid for nid in by_color["kio"] if (game.planet(nid).get("level") or 0) == 0}
+        if os.getenv("KEEP_KIO_LV0_TRAP", "1").lower() not in ("0", "false", "no")
+        else set()
+    )
     for cand in raw_targets:
         if cand in game.skip or time.time() < game.skip_until.get(cand, 0):
+            continue
+        if cand in kio_trap_lv0:
+            log.info('Salto %s: trappola Kio lv=0 (conquisto prima i pianeti lv>0)', cand)
             continue
         cand_owner = own_map.get(cand)
         if cand_owner in unattackable:
@@ -1054,9 +1093,10 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
     # Intercettazione opportunistica gratis di Kio con cariche pronte solo se rapidissima e su nostri pianeti
     if tour_nodes and stamina_wait <= 60 and "kio" in enabled and not game.djjeck_purge:
         if has_fast_kio_intercept(game, s, here, saved_wps, my_nodes, sancts,
-                                  allow_any_target=False, max_direct_s=90.0, max_wp_s=75.0):
+                                  allow_any_target=False, max_direct_s=90.0, max_wp_s=75.0,
+                                  trap_nodes=kio_all_lv0):
             intercept_kio(game, saved_wps, enabled=enabled, allow_any_target=False,
-                          max_direct_s=90.0, max_wp_s=75.0)
+                          max_direct_s=90.0, max_wp_s=75.0, trap_nodes=kio_all_lv0)
             return
 
     if tour_nodes and stamina_wait > 60:
@@ -1068,11 +1108,11 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
             return
         if "kio" in enabled and has_fast_kio_intercept(
             game, s, here, saved_wps, my_nodes, sancts,
-            allow_any_target=True, max_direct_s=200.0, max_wp_s=150.0,
+            allow_any_target=True, max_direct_s=200.0, max_wp_s=150.0, trap_nodes=kio_all_lv0,
         ):
             log.info("Stamina in ricarica (~%.0fs): intercetto gratis MFNB #134 facilmente raggiungibile!", stamina_wait)
             intercept_kio(game, saved_wps, enabled=enabled, allow_any_target=True,
-                          max_direct_s=200.0, max_wp_s=150.0)
+                          max_direct_s=200.0, max_wp_s=150.0, trap_nodes=kio_all_lv0)
             return
         low_planets = [
             nid for nid, mp in game.my_planets().items()
@@ -1099,10 +1139,10 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
 
     if not tour_nodes and "kio" in enabled and has_fast_kio_intercept(
         game, s, here, saved_wps, my_nodes, sancts,
-        allow_any_target=True, max_direct_s=200.0, max_wp_s=150.0,
+        allow_any_target=True, max_direct_s=200.0, max_wp_s=150.0, trap_nodes=kio_all_lv0,
     ):
         intercept_kio(game, saved_wps, enabled=enabled, allow_any_target=True,
-                      max_direct_s=200.0, max_wp_s=150.0)
+                      max_direct_s=200.0, max_wp_s=150.0, trap_nodes=kio_all_lv0)
         return
     if not tour_nodes and reoptimize_wps and needed_wps:
         tour_wp, tot_wp, _ = plan_tour(game, here, needed_wps, saved_wps=saved_wps, ship=s)
