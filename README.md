@@ -72,7 +72,7 @@ Cosa fa lo script:
 Gestione sessione `tmux`:
 - **Staccarti lasciando il bot attivo**: `Ctrl+B` poi `D`
 - **Riattaccarti al log in diretta**: `tmux attach -t norelecbot`
-- **Fermare il bot in sicurezza** (attende la fine dell'azione corrente): `Ctrl+C` dentro `tmux`
+- **Fermare il bot in sicurezza** (attende la fine dell'azione corrente): `Ctrl+C` dentro `tmux`; un secondo `Ctrl+C` lo ferma subito
 - **Arresto forzato immediato**: `tmux kill-session -t norelecbot`
 
 ### 2. Avvio diretto (`bot.main` / `norelecbot`)
