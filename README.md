@@ -38,6 +38,7 @@ Tutte le impostazioni configurabili tramite `.env` (i flag da riga di comando ha
 | `BOT_TARGETS` | `yellow,kio` | Target di conquista se `-t` e l'argomento posizionale non sono passati. Valori: `white`, `yellow`, `red`, `kio`, `all`. |
 | `REOPTIMIZE_WAYPOINTS` | `false` | Se `1`, `true` o `yes`, attiva la riottimizzazione dei waypoint (equivalente a `--reoptimize-waypoints`). |
 | `PRIORITIZE_DJJECK` | `false` | Se `1`, `true` o `yes`, attiva la priorità assoluta sui pianeti `red` (equivalente a `--prioritize-djjeck`). |
+| `CAMP_KIO` | `false` | Se `1`, `true` o `yes`, dedica 1 waypoint fisso su Kio per intercettarla e riportarla subito a `1 HP` appena ripara (equivalente a `--camp-kio`). |
 | `MAX_WAYPOINTS` | `16` | Numero massimo di waypoint custom calcolati oltre al waypoint di default (capitale). |
 | `WAYPOINT_SYMBOL` | `★` | Prefisso applicato ai nomi dei pianeti impostati come waypoint (usato anche da `rename_planets.py`). |
 | `AMMO_MIN_RATIO` | `0.5` | Soglia minima di riempimento stiva (`0.5` = 50% di `hold`) sotto cui la simulazione inserisce un checkpoint di ricarica grey ball (salvo target `gray` auto-sufficienti). |
@@ -120,8 +121,9 @@ Apre Chromium con profilo persistente `./browser_profile`, tenta il login automa
 | `-u`, `--username` | Stringa | `GAME_USERNAME` in `.env` | Sovrascrive lo username di gioco. |
 | `-p`, `--password` | Stringa | `GAME_PASSWORD` in `.env` | Sovrascrive la password di gioco. |
 | `--setup-waypoints` | Flag booleano | `False` | Prima di avviare il ciclo di conquista, calcola i waypoint ottimali mancanti, costruisce un tour e visita/salva tutti i waypoint finché non vengono raggiunti o si satura il limite (a meno di `--reoptimize-waypoints`). |
-| `--reoptimize-waypoints` | Flag booleano | `REOPTIMIZE_WAYPOINTS` / `False` | Ricalcola la griglia ideale di waypoint (1 default + fino a `MAX_WAYPOINTS` custom) riutilizzando i waypoint salvati entro peso `<= 75`, poi sostituisce gradualmente quelli obsoleti mentre il bot viaggia, passa entro `90s` o attende la ricarica della stamina. |
+| `--reoptimize-waypoints` | Flag booleano | `REOPTIMIZE_WAYPOINTS` / `False` | Ricalcola la griglia ideale di waypoint (1 default + fino a `MAX_WAYPOINTS` custom) riutilizzando i waypoint salvati entro peso `<= 75`, poi sostituisce gradualmente quelli obsoleti mentre il bot viaggia, passa entro `90s` o attende la ricarica della stamina. Con `--camp-kio`, riserva `1` slot su Kio e ottimizza i restanti `15`. |
 | `--prioritize-djjeck` | Flag booleano | `PRIORITIZE_DJJECK` / `False` | Aggiunge automaticamente `red` ai target attivi e dà precedenza assoluta a **tutti** i pianeti rossi finché ce ne sono di conquistabili; sospende inoltre il controllo di intercettazione anticipata di Kio a stamina pronta. |
+| `--camp-kio` | Flag booleano | `CAMP_KIO` / `False` | Dedica 1 waypoint sentinella fisso su Kio (mai sostituito da `--reoptimize-waypoints` e mai usato per salti verso altri target). Appena `MFNB #134` esce dalla riparazione ed è attiva, la intercetta subito gratis (`0` stamina) per resettarla a `1 HP` sulla base prima che si espanda o accumuli grey ball. |
 
 ---
 
@@ -131,14 +133,14 @@ Apre Chromium con profilo persistente `./browser_profile`, tenta il login automa
 # 1. Modalità predefinita: conquista gialli + pianeti di Kio, intercetta Kio quando conveniente
 ./run_tmux.sh
 
-# 2. Combo completa anti-gialli, anti-djjeck e anti-Kio con riottimizzazione dinamica dei waypoint
-./run_tmux.sh -t yellow,red,kio --reoptimize-waypoints
+# 2. Combo completa anti-10 (gialli), anti-djjeck (rossi) e presidio fisso su Kio + waypoint ottimali
+./run_tmux.sh -t yellow,red,kio --camp-kio --reoptimize-waypoints
 
-# 3. Svuota prioritariamente tutti i pianeti di @djjeck (red), poi passa agli altri target
-./run_tmux.sh -t yellow,red,kio --prioritize-djjeck
+# 3. Svuota prioritariamente tutti i pianeti di @djjeck (red) mantenendo comunque il presidio su Kio
+./run_tmux.sh -t yellow,red,kio --camp-kio --prioritize-djjeck
 
 # 4. Prepara subito tutti i 16 waypoint mancanti prima di iniziare le conquiste
-./run_tmux.sh -t yellow,kio --setup-waypoints --reoptimize-waypoints
+./run_tmux.sh -t yellow,red,kio --camp-kio --setup-waypoints --reoptimize-waypoints
 
 # 5. Espansione totale inclusi i pianeti bianchi liberi (con checkpoint rifornimento automatici)
 ./run_tmux.sh -t all
@@ -153,7 +155,7 @@ uv run python -u -m bot.main -u MioUtente -p MiaPassword -t yellow,kio
 
 1. **Priorità conquiste**: in condizioni normali il bot pianifica il giro ottimo (`Nearest Neighbor + 2-opt`) considerando sia il volo diretto sia i salti istantanei (`jump`) dai waypoint salvati.
 2. **Stamina e attacchi gratuiti**: la stamina (3 cariche, 1 ogni 20 minuti) + 50% batteria viene attesa **solo** per `conquer`. Gli attacchi tra navi (`attack-ship`) sono gratuiti e vengono eseguiti senza attendere la stamina; eventuali navi difensive di `@djjeck` (`owner_id == 2`) trovate in orbita fanno saltare subito il pianeta per 30 minuti evitando attese inutili.
-3. **Gestione Kio H24**: conquista i pianeti di Kio di qualsiasi colore H24, non blocca permanentemente la sua capitale provvisoria sull'ultimo pianeta, mantiene una zona cuscinetto esca vicino a Kio quando ci sono almeno 6 bersagli, e intercetta gratis `MFNB #134` solo se raggiungibile in fretta (su nostri pianeti con stamina pronta, o su qualsiasi nodo attivo durante il cooldown della stamina).
+3. **Gestione Kio H24 (`KEEP_KIO_LV0_TRAP`, `--camp-kio`)**: conquista i pianeti di Kio di qualsiasi colore H24, non blocca permanentemente la sua capitale provvisoria sull'ultimo pianeta, mantiene una zona cuscinetto esca vicino a Kio quando ci sono almeno 6 bersagli, intercetta gratis `MFNB #134` quando conveniente e — con `--camp-kio` — le riserva 1 waypoint dedicato (intoccabile da riottimizzazione e navigazione ordinaria) per resettarla subito a `1 HP` appena finisce la riparazione.
 4. **Controllo `@djjeck` a isteresi**: se `red` è attivo e `@djjeck` supera i `33` pianeti, attiva la modalità prioritaria finché non scende a `<= 29` (sotto la soglia critica `37`), lasciando a Kio i pianeti rossi più vicini a lei e catturando al volo i rossi incontrati lungo la rotta.
 
 Per tutti i dettagli algoritmici, le soglie numeriche e le formule complete consulta **[STRATEGIES.md](STRATEGIES.md)**.

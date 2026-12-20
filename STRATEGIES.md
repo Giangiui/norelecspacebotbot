@@ -57,7 +57,7 @@ Prima di lanciare `/move`:
 ### Selezione matematica (`compute_target_waypoints`)
 Calcola una copertura ottimale composta dai waypoint di default (capitale) + fino a **`MAX_WAYPOINTS` (`16`)** waypoint custom:
 1. **Modalità standard**: mantiene fissi **tutti** i waypoint già salvati e riempie solo gli eventuali slot liberi.
-2. **Modalità `--reoptimize-waypoints`**: mantiene fissi **solo** i waypoint di default e calcola da zero la griglia globale ottimale tramite:
+2. **Modalità `--reoptimize-waypoints`**: mantiene fissi solo i waypoint di default più l'eventuale waypoint sentinella dedicato a Kio (`fixed_custom` quando `--camp-kio` è attivo, occupando 1 dei `16` slot custom e ottimizzando i restanti `15`), e calcola da zero la griglia globale ottimale tramite:
    - Inizializzazione *greedy farthest-first* su tutti i nodi pianeta;
    - Fino a `2` passate di scambio locale minimizzando $\sum \text{dist}_{\min} + 0.3 \times \max(\text{dist}_{\min})$;
    - **Sostituzione conservativa**: se uno slot calcolato dista in peso Dijkstra `<= 75` da un waypoint custom già esistente (non altrimenti assegnato), riusa il waypoint esistente evitando spostamenti inutili;
@@ -67,8 +67,8 @@ Calcola una copertura ottimale composta dai waypoint di default (capitale) + fin
 Ogni volta che la nave si trova su un nodo appartenente a `desired_wps` e non ancora presente in `saved_wps`:
 - Prova `save_waypoint()` e appone la stella `★` al nome del pianeta (`sync_waypoint_star`).
 - Se raggiunge il limite di slot:
-  - Senza `--reoptimize-waypoints`: imposta `waypoint_limit_reached = True` e smette di salvare nuovi waypoint.
-  - Con `--reoptimize-waypoints`: cerca i waypoint salvati **obsoleti** (non presenti in `desired_wps`, esclusi i default), sceglie la vittima che ha la distanza minima verso gli altri waypoint salvati (massima ridondanza), la elimina con `DELETE /api/waypoints/{id}`, le toglie la stella `★` dal nome e salva il nuovo waypoint.
+  - Senza `--reoptimize-waypoints`: imposta `waypoint_limit_reached = True` e smette di salvare nuovi waypoint (fatta eccezione per l'eventuale nodo protetto da `--camp-kio`, che può sostituire `1` waypoint non protetto più ridondante per garantirsi lo slot).
+  - Con `--reoptimize-waypoints`: cerca i waypoint salvati **obsoleti** (non presenti in `desired_wps`, esclusi default e `protected_wps`), sceglie la vittima che ha la distanza minima verso gli altri waypoint salvati (massima ridondanza), la elimina con `DELETE /api/waypoints/{id}`, le toglie la stella `★` dal nome e salva il nuovo waypoint.
 
 ### Momenti in cui il bot imposta i waypoint mancanti (`reoptimize_wps=True`)
 1. **Setup iniziale (`--setup-waypoints`)**: prima di iniziare il loop delle conquiste, visita e salva tutti i waypoint mancanti in ordine `plan_tour`.
@@ -143,6 +143,12 @@ Simula fino a 5 mosse future di Kio usando:
 - inclusione di navi avversarie ferme (non alleate di Kio e fuori dai santuari);
 - velocità motori Kio (`7.5 / 6.0` secondi/peso) + sosta stimata `45s` per pianeta.
 
+### Presidio fisso e reset immediato (`--camp-kio` / `CAMP_KIO`)
+Quando `--camp-kio` è attivo (anche se `kio` non è in `-t` oppure durante `--prioritize-djjeck` / `djjeck_purge`):
+- **Selezione e protezione di 1 waypoint sentinella (`pick_kio_camp_waypoint`)**: sceglie `1` nodo dedicato su Kio secondo priorità deterministica — (1) pianeta Kio `lv=0`, (2) capitale provvisoria di Kio, (3) primo pianeta di Kio disponibile, (4) nodo attuale/destinazione di `MFNB #134` (preferendo a parità un nodo già salvato per evitare rotazioni inutili). Lo blocca in `fixed_custom` / `protected_wps` occupando `1` dei `16` slot custom: `--reoptimize-waypoints` non lo sposta né lo rimpiazza mai (ottimizzando gli altri `15`), e se non è ancora salvato il bot lo visita e lo salva subito (anche in `--setup-waypoints`).
+- **Isolamento dalla navigazione ordinaria (`nav_wps = saved_wps - protected_wps`)**: tutte le pianificazioni e i viaggi non-Kio (`plan_tour`, `build_checkpoints`, `near_wps`, `needed_wps`, rifornimenti grey ball, terraform, catture al volo e `go(t)`) ricevono `nav_wps`, quindi **non usano mai** il waypoint sentinella di Kio come scorciatoia.
+- **Reset immediato a `1 HP` (costo `0` stamina)**: all'inizio di `cycle()`, prima del giro di conquista, se `MFNB #134` risulta attiva (`is_kio_active_threat`) usa l'intero `saved_wps` (incluso il waypoint dedicato) per raggiungerla subito (`allow_any_target=True`, `allow_ambush=False`, entro **`180s` diretto** o **`210s` via jump** inclusa attesa cooldown jump, tolleranza volo inseguimento 1-hop `max_after_kio_s = 120s`, oltre a `trap_nodes = kio_all_lv0`). Senza imboscate passive (`allow_ambush=False`), evita di parcheggiare come esca e riporta Kio a `1 HP` prima che si sposti, accumuli palle o conquisti altri mondi.
+
 ### Intercettazione gratuita opportunistica e trappola capitale `lv=0` (`KEEP_KIO_LV0_TRAP=1`)
 Il bot verifica se una nave di Kio è **attiva** (`is_kio_active_threat`: né relitto `hp <= 1`, né in ritirata `hp < hull / 2`), fuori dai santuari e non temporaneamente ignorata (`kio_ignored_target`):
 
@@ -152,7 +158,7 @@ Il bot verifica se una nave di Kio è **attiva** (`is_kio_active_threat`: né re
 - **Con cariche pronte (`stamina_wait <= 60`, `tour_nodes` presente, fuori da `djjeck_purge`)**:
   - Priorità assoluta alle conquiste; oltre al reset della trappola `lv=0`, intercetta `MFNB #134` gratis solo se Kio è diretta o ferma **su un nostro pianeta (`my_nodes`)** e raggiungibile rapidamente entro **`90s` diretto** o **`75s` via jump** (`my_eta <= kio_rem + 30` se in volo, `my_eta <= 35` se ferma), **senza imboscate multi-hop** (`allow_ambush=False`).
 - **In cooldown stamina (`stamina_wait > 60`) o senza altri target pianeta (`not tour_nodes`)**:
-  - Non potendo comunque conquistare, amplia il raggio a qualsiasi nodo attivo non-santuario entro **`200s` diretto** o **`150s` via jump**, abilitando anche imboscate predittive sul prossimo bersaglio (`allow_any_target=True`, `allow_ambush=True`).
+  - Non potendo comunque conquistare, amplia il raggio a qualsiasi nodo attivo non-santuario entro **`200s` diretto** o **`150s` via jump**, abilitando imboscate predittive sul prossimo bersaglio salvo quando `--camp-kio` è attivo (`allow_any_target=True`, `allow_ambush=not camp_kio`).
 
 **Condizioni di rientro immediato (`wait_arrival` / `intercept_kio`)**:
 - Kio va fuori combattimento (`hp <= 1` o `hp < hull / 2`);
