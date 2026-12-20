@@ -568,7 +568,7 @@ def _pick_kio_intercept_plan(game, ship, here, saved_wps, my_nodes, sancts, *,
         else:
             if node in trap_set and can_reach_kio_fast(
                 game, ship, here, node, saved_wps,
-                max_direct_s=max(max_direct_s, 120.0), max_wp_s=max(max_wp_s, 105.0),
+                max_direct_s=max(max_direct_s, 180.0), max_wp_s=max(max_wp_s, 175.0),
             ):
                 return (sh, node, False, 0.0, my_eta, 0.0)
             if (allow_any_target or node in my_nodes) and fast_here and (allow_any_target or my_eta <= 35):
