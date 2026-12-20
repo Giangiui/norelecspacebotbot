@@ -1,0 +1,1325 @@
+"""Loop principale: conquista pianeti gialli/bianchi, ricarica grey ball, ripara hull.
+
+Avvio:  python3 -m bot.main
+"""
+import argparse
+import heapq
+import json
+import logging
+import math
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+from statistics import NormalDist
+
+from dotenv import load_dotenv
+
+from .actions import Game
+from .auth import Auth
+from .client import ApiError, Client
+
+_WP_CACHE_FILE = Path(__file__).resolve().parent.parent / ".wp_cache.json"
+
+load_dotenv()
+TARGET_COLORS = {"yellow", "white"}
+TERRAFORM_COLORS = set(os.getenv("TERRAFORM_COLORS", "white").split(","))  # white = pianeti liberi (mappa)
+AMMO_MIN_RATIO = float(os.getenv("AMMO_MIN_RATIO", "0.5"))   # ricarica sotto il 50% dell'hold
+HULL_MIN_RATIO = float(os.getenv("HULL_MIN_RATIO", "0.9"))   # cura sotto il 90% di hull
+log = logging.getLogger("bot")
+stop = False
+
+
+def _sig(*_):
+    global stop
+    stop = True
+    log.info("Arresto richiesto (Ctrl+C): termino dopo l'azione corrente")
+
+
+DISTANCE_CDF_KNOTS = (
+    (2.7, 0.00), (17.3, 0.05), (23.8, 0.10), (29.7, 0.15), (34.9, 0.20),
+    (40.0, 0.25), (44.1, 0.30), (47.7, 0.35), (51.5, 0.40), (55.6, 0.45),
+    (59.9, 0.50), (63.6, 0.55), (67.6, 0.60), (72.2, 0.65), (77.3, 0.70),
+    (83.5, 0.75), (89.6, 0.80), (97.5, 0.85), (107.6, 0.90), (123.8, 0.95),
+    (261.9, 1.00),
+)
+_BELL = NormalDist(35.0, 25.0 / 3.0)
+_BELL_LO_CDF = _BELL.cdf(10.0)
+_BELL_HI_CDF = _BELL.cdf(60.0)
+
+
+def dist(g, a, b):
+    """Peso esatto server-side dell'arco (galaxy_layout.edge_weight via DISTANCE_CDF_KNOTS)."""
+    euclid = math.hypot(g[a]["x"] - g[b]["x"], g[a]["y"] - g[b]["y"])
+    if euclid <= DISTANCE_CDF_KNOTS[0][0]:
+        p = 0.0
+    elif euclid >= DISTANCE_CDF_KNOTS[-1][0]:
+        p = 1.0
+    else:
+        p = 1.0
+        for (d0, p0), (d1, p1) in zip(DISTANCE_CDF_KNOTS, DISTANCE_CDF_KNOTS[1:]):
+            if euclid <= d1:
+                p = p0 + (p1 - p0) * (euclid - d0) / (d1 - d0)
+                break
+    mins = _BELL.inv_cdf(_BELL_LO_CDF + p * (_BELL_HI_CDF - _BELL_LO_CDF))
+    return float(max(1, round(mins * 60.0 / 30.0)))
+
+
+def _get_adj(game):
+    """Costruisce una sola volta la lista di adiacenza pesata `adj[u] = [(v, peso), ...]`."""
+    adj = getattr(game, "_adj_cache", None)
+    if adj is None:
+        g = game.graph()
+        adj = {}
+        for a, b in game.edges():
+            w = dist(g, a, b)
+            adj.setdefault(a, []).append((b, w))
+            adj.setdefault(b, []).append((a, w))
+        game._adj_cache = adj
+    return adj
+
+
+def path_costs(game, src):
+    """Dijkstra cachato sul grafo di navigazione: costo = lunghezza lungo gli archi."""
+    cache = getattr(game, "_dijkstra_cache", None)
+    if cache is not None and src in cache:
+        return cache[src]
+    adj = _get_adj(game)
+    heappush = heapq.heappush
+    heappop = heapq.heappop
+    best, heap = {src: (0.0, 0)}, [(0.0, 0, src)]
+    while heap:
+        d, h, n = heappop(heap)
+        if best[n][0] < d:
+            continue
+        nh = h + 1
+        for m, ew in adj.get(n, ()):
+            nd = d + ew
+            old = best.get(m)
+            if old is None or nd < old[0] or (nd == old[0] and nh < old[1]):
+                best[m] = (nd, nh)
+                heappush(heap, (nd, nh, m))
+    if cache is not None:
+        cache[src] = best
+    return best
+
+
+MAX_CUSTOM_WAYPOINTS = int(os.getenv("MAX_WAYPOINTS", "16"))
+
+
+def _load_wp_disk_cache(key_list):
+    try:
+        if _WP_CACHE_FILE.exists():
+            data = json.loads(_WP_CACHE_FILE.read_text())
+            if data.get("key") == key_list and isinstance(data.get("selected"), list):
+                return list(data["selected"])
+    except Exception:
+        pass
+    return None
+
+
+def _save_wp_disk_cache(key_list, selected):
+    try:
+        _WP_CACHE_FILE.write_text(json.dumps({"key": key_list, "selected": list(selected)}))
+    except Exception:
+        pass
+
+
+def _col_min(rows, n_p):
+    if not rows:
+        return [1e18] * n_p
+    if len(rows) == 1:
+        return list(rows[0])
+    return list(map(min, *rows))
+
+
+def compute_target_waypoints(game, max_custom=MAX_CUSTOM_WAYPOINTS, reoptimize=False):
+    """Calcola i waypoint ottimali (default + max_custom custom) con cache memoria/disco."""
+    g = game.graph()
+    edges = game.edges()
+    wps = game.waypoints()
+    default_ids = [w["node_id"] for w in wps if w.get("is_default")]
+    saved_custom_ids = tuple(sorted(w["node_id"] for w in wps if not w.get("is_default")))
+    base_key = (len(g), len(edges), tuple(default_ids), max_custom, reoptimize, () if reoptimize else saved_custom_ids)
+    full_key = (base_key, saved_custom_ids if reoptimize else ())
+    if getattr(game, "_wp_cache_key", None) == full_key and getattr(game, "_wp_cache_val", None):
+        return list(game._wp_cache_val)
+
+    fixed = list(default_ids) if reoptimize else [w["node_id"] for w in wps]
+    max_total = len(default_ids) + max_custom
+    if len(fixed) >= max_total:
+        return fixed[:max_total]
+
+    n_fixed = len(fixed)
+    disk_key = [len(g), len(edges), list(default_ids), max_custom, bool(reoptimize),
+                [] if reoptimize else list(saved_custom_ids)]
+    if getattr(game, "_wp_base_cache_key", None) == base_key and getattr(game, "_wp_base_cache_val", None):
+        base_selected = list(game._wp_base_cache_val)
+    elif hasattr(game, "c") and (cached := _load_wp_disk_cache(disk_key)) is not None:
+        base_selected = cached
+        game._wp_base_cache_key = base_key
+        game._wp_base_cache_val = list(base_selected)
+    else:
+        planet_ids = [nid for nid, n in g.items() if n.get("p")]
+        idx = {nid: i for i, nid in enumerate(planet_ids)}
+        n_p = len(planet_ids)
+        all_d = {u: path_costs(game, u) for u in planet_ids}
+        mat = [[all_d[u].get(v, (1e18, 0))[0] for v in planet_ids] for u in planet_ids]
+
+        sel_idx = [idx[w] for w in fixed if w in idx]
+        sel_set = set(sel_idx)
+        best_to_sel = _col_min([mat[s] for s in sel_idx], n_p)
+        while len(sel_idx) < max_total and len(sel_idx) < n_p:
+            nxt = max((j for j in range(n_p) if j not in sel_set), key=best_to_sel.__getitem__)
+            sel_idx.append(nxt)
+            sel_set.add(nxt)
+            best_to_sel = list(map(min, best_to_sel, mat[nxt]))
+
+        # Raffinamento locale veloce (max 2 passate) con lookup C-level
+        for _ in range(2):
+            changed = False
+            for slot in range(n_fixed, len(sel_idx)):
+                others = [sel_idx[k] for k in range(len(sel_idx)) if k != slot]
+                base = _col_min([mat[s] for s in others], n_p)
+                max_j = max(range(n_p), key=base.__getitem__)
+                base_max = base[max_j]
+                cur_w = sel_idx[slot]
+                cur_row = mat[cur_w]
+                if cur_row[max_j] >= base_max:
+                    best_s = sum(map(min, base, cur_row)) + 0.3 * base_max
+                else:
+                    vals0 = list(map(min, base, cur_row))
+                    best_s = sum(vals0) + 0.3 * max(vals0)
+                best_w = cur_w
+                for cand in range(n_p):
+                    if cand in sel_set:
+                        continue
+                    row = mat[cand]
+                    if row[max_j] >= base_max:
+                        ts = sum(map(min, base, row)) + 0.3 * base_max
+                    else:
+                        vals = list(map(min, base, row))
+                        ts = sum(vals) + 0.3 * max(vals)
+                    if ts + 1e-6 < best_s:
+                        best_s, best_w = ts, cand
+                if best_w != cur_w:
+                    sel_set.remove(cur_w)
+                    sel_set.add(best_w)
+                    sel_idx[slot] = best_w
+                    changed = True
+            if not changed:
+                break
+
+        base_selected = [planet_ids[i] for i in sel_idx]
+        game._wp_base_cache_key = base_key
+        game._wp_base_cache_val = list(base_selected)
+        if hasattr(game, "c"):
+            _save_wp_disk_cache(disk_key, base_selected)
+
+    selected = list(base_selected)
+    if reoptimize:
+        saved_custom = [w["node_id"] for w in wps if not w.get("is_default")]
+        unused_saved = [sw for sw in saved_custom if sw not in selected and sw in g]
+        for pos in range(n_fixed, len(selected)):
+            w = selected[pos]
+            if w in saved_custom or not unused_saved:
+                continue
+            wd = path_costs(game, w)
+            nearest_sw = min(unused_saved, key=lambda sw: wd.get(sw, (1e18, 0))[0])
+            if wd.get(nearest_sw, (1e18, 0))[0] <= 75:
+                selected[pos] = nearest_sw
+                unused_saved.remove(nearest_sw)
+    game._wp_cache_key = full_key
+    game._wp_cache_val = list(selected)
+    return selected
+
+
+def maybe_save_waypoint(game, desired_wps, saved_wps, reoptimize=False):
+    """Se la nave è su un waypoint pianificato non ancora salvato, lo salva (cancellando 1 obsoleto se pieno)."""
+    if game.waypoint_limit_reached and not reoptimize:
+        return
+    here = game.ship()["current_node_id"]
+    if here in desired_wps and here not in saved_wps:
+        try:
+            wps = game.waypoints()
+            custom_wps = [w for w in wps if not w.get("is_default")]
+            if len(custom_wps) >= MAX_CUSTOM_WAYPOINTS:
+                obsolete = [
+                    w for w in custom_wps
+                    if w["node_id"] not in set(desired_wps)
+                ]
+                if not obsolete:
+                    game.waypoint_limit_reached = True
+                    return
+                victim = min(
+                    obsolete,
+                    key=lambda w: min(
+                        (path_costs(game, w["node_id"]).get(o, (1e18, 0))[0]
+                         for o in saved_wps if o != w["node_id"]),
+                        default=1e18,
+                    ),
+                )
+                game.delete_waypoint(victim["id"])
+                saved_wps.discard(victim["node_id"])
+                log.info("Sostituzione waypoint: rimosso obsoleto %s (%s)",
+                         victim["node_id"], victim.get("node_name", ""))
+                game.sync_waypoint_star(victim["node_id"], is_wp=False)
+            game.save_waypoint()
+            saved_wps.add(here)
+            game.waypoint_limit_reached = False
+            game.sync_waypoint_star(here, is_wp=True)
+        except ApiError as e:
+            msg = e.message.lower()
+            if any(w in msg for w in ("limit", "max", "full", "already")):
+                log.warning("Save waypoint %s: %s (limite raggiunto)", here, e.message)
+                if "already" not in msg:
+                    game.waypoint_limit_reached = True
+            else:
+                log.warning("Save waypoint %s fallito: %s", here, e.message)
+
+
+def est_travel_secs(cost, ship, with_hop_risk=False):
+    """Tempo esatto in secondi da peso server (weight * 7.5 / engine_speed) + penalità guasti per hop (8% * 600s mitigato)."""
+    spd = max(1, ship.get("engine_speed") or 6)
+    if isinstance(cost, tuple):
+        w, hops = cost
+    else:
+        w, hops = cost, 0
+    if w >= 1e17:
+        return 1e18
+    secs = w * (7.5 / spd)
+    if with_hop_risk and hops > 0:
+        # Ogni hop ha 8% rischio evento; guasto motore +600s mitigato da engine_speed (5%/livello, cap 85%)
+        hop_risk = 0.08 * max(0.15, 1.0 - 0.05 * spd) * 600.0
+        secs += hops * hop_risk
+    return secs
+
+
+def go(game, node, saved_wps=None, desired_wps=None, reoptimize=False, watch_kio=False,
+       track_ship_id=None, track_node=None):
+    s = game.ship()
+    here = s["current_node_id"]
+    if here != node and saved_wps and s.get("energy", 0) >= 200:
+        direct_pair = path_costs(game, here).get(node, (1e18, 0))
+        direct_secs = est_travel_secs(direct_pair, s, with_hop_risk=True)
+        wait_cd = max(0.0, (s.get("jump_cooldown_until") or 0) - time.time())
+        best_wp, best_total_secs = None, direct_secs
+        for wp in saved_wps:
+            wp_secs = est_travel_secs(path_costs(game, wp).get(node, (1e18, 0)), s, with_hop_risk=True)
+            cand_secs = wait_cd + wp_secs
+            # Se il jump è pronto, richiede un risparmio minimo (45s) per non bruciare il cooldown su tratte brevi;
+            # se è in cooldown, aspetta solo se risparmia almeno 25s netti rispetto a viaggiare subito.
+            min_gain = 45.0 if wait_cd == 0 else 25.0
+            if cand_secs + min_gain < best_total_secs:
+                best_wp, best_total_secs = wp, cand_secs
+        if best_wp is not None and best_wp != here:
+            stop_node = s.get("next_hop_node_id")
+            can_jump_now = True
+            if stop_node is not None:
+                rem_stop = max(0.0, (s.get("arrival_epoch_seconds") or 0) - time.time())
+                if rem_stop + best_total_secs + 30 < direct_secs:
+                    log.info("Nave in viaggio: devio per fermarmi su %s (~%.0fs) e poi usare jump -> %s",
+                             stop_node, rem_stop, best_wp)
+                    if s.get("destination_node_id") != stop_node:
+                        game.move(stop_node)
+                    s = game.wait_arrival(watch_kio=False)
+                    here = s["current_node_id"]
+                    wait_cd = max(0.0, (s.get("jump_cooldown_until") or 0) - time.time())
+                else:
+                    can_jump_now = False
+            if can_jump_now and here != node and best_wp != here:
+                if wait_cd > 0:
+                    log.info("Attendo cooldown jump %.0fs per risparmiare ~%.0fs rispetto al viaggio diretto (%.0fs)",
+                             wait_cd, direct_secs - best_total_secs, direct_secs)
+                    time.sleep(wait_cd + 0.2)
+                try:
+                    log.info("Scorciatoia Waypoint: jump %s -> %s (tempo ~%.0fs vs diretto ~%.0fs)",
+                             here, best_wp, best_total_secs, direct_secs)
+                    game.jump(best_wp)
+                    s = game.ship()
+                    here = s["current_node_id"]
+                    p_wp = game.planet(here)
+                    if p_wp.get("owner_id") == game.player_id:
+                        if s["hp"] < s["hull"]:
+                            game.repair()
+                        if p_wp.get("ball_color") == "gray" and game.ship_gray() < s["hold"]:
+                            game.load_gray_if_any(here)
+                except ApiError as e:
+                    log.warning("Jump verso %s fallito (%s), proseguo via move", best_wp, e.message)
+    if here != node or s.get("next_hop_node_id") is not None:
+        if s.get("destination_node_id") != node:
+            r = game.move(node)
+            log.info("Move -> %s (hops %s, ETA %ss)", node, r["hops"], r["total_eta_seconds"])
+        arr = game.wait_arrival(watch_kio=watch_kio, track_ship_id=track_ship_id,
+                                track_node=track_node if track_node is not None else node)
+        if arr.get("current_node_id") != node or arr.get("next_hop_node_id") is not None:
+            return False
+    if desired_wps and saved_wps is not None:
+        maybe_save_waypoint(game, desired_wps, saved_wps, reoptimize=reoptimize)
+    return True
+
+
+def my_best_eta(game, ship, here, target_node, saved_wps):
+    """Stima il miglior tempo in secondi (diretto o via waypoint, incluso rischio hop) per raggiungere target_node."""
+    direct_s = est_travel_secs(path_costs(game, here).get(target_node, (1e18, 0)), ship, with_hop_risk=True)
+    if not saved_wps or ship.get("energy", 0) < 200 or ship.get("next_hop_node_id") is not None:
+        return direct_s, None
+    wait_cd = max(0.0, (ship.get("jump_cooldown_until") or 0) - time.time())
+    best_s, best_wp = direct_s, None
+    for wp in saved_wps:
+        cand = wait_cd + est_travel_secs(path_costs(game, wp).get(target_node, (1e18, 0)), ship, with_hop_risk=True)
+        if cand + (45.0 if wait_cd == 0 else 25.0) < best_s:
+            best_s, best_wp = cand, wp
+    return best_s, best_wp
+
+
+def predict_kio_next_target(game, from_node, exclude_nodes=None, kio_count_offset=0, excluded_owners=None):
+    """Prevede il prossimo bersaglio di Kio da `from_node` (bersaglio valido più vicino)."""
+    excl = set(exclude_nodes or ())
+    excl_own = set(excluded_owners or ())
+    own = game.ownership()
+    kio_count = sum(1 for o in own.values() if o == KIO_OWNER_ID) + kio_count_offset
+    pc = path_costs(game, from_node)
+    candidates = set()
+    for nid, owner in own.items():
+        if nid in excl or owner == KIO_OWNER_ID or owner in excl_own:
+            continue
+        if owner is None and kio_count >= 20:
+            continue
+        p = game.planet(nid)
+        if p.get("is_capital") or p.get("is_sanctuary"):
+            continue
+        candidates.add(nid)
+    for sh in game.visible_ships():
+        if sh.get("next_hop_node_id") is not None:
+            continue
+        oid = sh.get("owner_id")
+        if oid in (None, KIO_OWNER_ID) or oid in excl_own:
+            continue
+        cn = sh.get("current_node_id")
+        if cn and cn not in excl and not game.planet(cn).get("is_sanctuary"):
+            candidates.add(cn)
+    if not candidates:
+        return None, 1e18
+    best = min(candidates, key=lambda n: pc.get(n, (1e18, 0))[0])
+    return best, pc.get(best, (1e18, 0))[0]
+
+
+def predict_kio_chain(game, first_node, first_rem, max_steps=5, excluded_owners=None):
+    """Simula i prossimi `max_steps` bersagli di Kio dopo `first_node` con ETA cumulata (motori lv 6, sosta ~45s)."""
+    chain = []
+    excl = {first_node}
+    cur = first_node
+    t = max(0.0, first_rem) + 45.0
+    if excluded_owners is None:
+        excluded_owners = game.kio_unattackable_owners()
+    for i in range(max_steps):
+        nxt, d_w = predict_kio_next_target(
+            game, cur, exclude_nodes=excl, kio_count_offset=i, excluded_owners=excluded_owners
+        )
+        if not nxt or d_w >= 1e17:
+            break
+        t += d_w * (7.5 / 6.0)
+        chain.append((nxt, t))
+        t += 45.0
+        excl.add(nxt)
+        cur = nxt
+    return chain
+
+
+def shortest_path_nodes(game, start, goal):
+    """Restituisce la lista dei nodi del cammino minimo da `start` a `goal`."""
+    if start == goal:
+        return [start]
+    adj = _get_adj(game)
+    dists = {start: 0.0}
+    prev = {}
+    pq = [(0.0, start)]
+    while pq:
+        d, u = heapq.heappop(pq)
+        if u == goal:
+            break
+        if d > dists.get(u, 1e18):
+            continue
+        for v, ew in adj.get(u, ()):
+            nd = d + ew
+            if nd < dists.get(v, 1e18):
+                dists[v] = nd
+                prev[v] = u
+                heapq.heappush(pq, (nd, v))
+    if goal not in prev:
+        return []
+    path = [goal]
+    cur = goal
+    while cur != start:
+        cur = prev[cur]
+        path.append(cur)
+    path.reverse()
+    return path
+
+
+def conquer_on_route(game, pid, enabled):
+    """Conquista un pianeta di passaggio durante un'intercettazione se valido e sicuro."""
+    if not enabled or pid in game.skip or time.time() < game.skip_until.get(pid, 0):
+        return False
+    p = game.planet(pid)
+    if p.get("owner_id") == game.player_id or p.get("is_capital") or p.get("is_sanctuary"):
+        return False
+    owner = p.get("owner_id")
+    if owner is None:
+        return False
+    ci = owner_color_index(game, owner)
+    kind = "kio" if owner == KIO_OWNER_ID else ("red" if ci == RED_INDEX else ("yellow" if ci == YELLOW_INDEX else ""))
+    if not kind or kind not in enabled:
+        return False
+    for sh in game.visible_ships():
+        if sh.get("next_hop_node_id") is None and sh.get("current_node_id") == pid:
+            if kind != "kio" or sh.get("owner_id") != KIO_OWNER_ID:
+                return False
+    log.info("Opportunità lungo la rotta: conquisto %s (%s)!", pid, kind)
+    if kind == "kio" and not game.clear_kio_mfnb(pid):
+        return False
+    ok = bool(game.conquer(pid))
+    if ok:
+        try:
+            game.rename(pid)
+        except ApiError:
+            pass
+        p_now = game.planet(pid, refresh=True)
+        if p_now.get("ball_color") == "gray":
+            game.load_gray_if_any(pid)
+        if (p_now.get("level") or 0) < 5:
+            game.terraform(pid, max_level=5)
+    s_after = game.ship()
+    if s_after["hp"] < s_after["hull"]:
+        game.repair()
+    return ok
+
+
+def _is_kio_target_ignored(game, ship_id, node):
+    entry = game.kio_ignored_target.get(ship_id)
+    if not entry:
+        return False
+    ign_node, until = entry
+    if time.time() >= until:
+        game.kio_ignored_target.pop(ship_id, None)
+        return False
+    return ign_node == node
+
+
+def _pick_kio_intercept_plan(game, ship, here, saved_wps, my_nodes, sancts, *,
+                             allow_any_target=False, allow_ambush=None, max_direct_s=90.0,
+                             max_wp_s=75.0, kio_excl=None):
+    """Restituisce (ship_kio, target_node, is_ambush, kio_rem, my_eta, kio_eta) se intercettabile velocemente."""
+    if allow_ambush is None:
+        allow_ambush = allow_any_target
+    candidates = [
+        sh for sh in game.kio_ships()
+        if game.is_kio_active_threat(sh)
+        and (sh.get("next_hop_node_id") or sh.get("current_node_id")) not in sancts
+        and not _is_kio_target_ignored(game, sh.get("id"), sh.get("next_hop_node_id") or sh.get("current_node_id"))
+    ]
+    if not candidates:
+        return None
+    pc = path_costs(game, here)
+    candidates.sort(key=lambda sh: pc.get(sh.get("next_hop_node_id") or sh.get("current_node_id"), (1e18, 0))[0])
+
+    for sh in candidates:
+        node = sh.get("next_hop_node_id") or sh.get("current_node_id")
+        if node is None or node in sancts:
+            continue
+        my_eta, _ = my_best_eta(game, ship, here, node, saved_wps)
+        fast_here = can_reach_kio_fast(
+            game, ship, here, node, saved_wps, max_direct_s=max_direct_s, max_wp_s=max_wp_s
+        )
+        if sh.get("next_hop_node_id"):
+            kio_rem = max(0.0, (sh.get("arrival_epoch_seconds") or 0) - time.time())
+            if (allow_any_target or node in my_nodes) and fast_here and my_eta <= kio_rem + 30:
+                return (sh, node, False, kio_rem, my_eta, kio_rem)
+            if allow_ambush and kio_rem <= 180 and (my_eta > kio_rem + 30 or (not allow_any_target and node not in my_nodes)):
+                if kio_excl is None:
+                    kio_excl = game.kio_unattackable_owners()
+                for cand_n, cand_kio_eta in predict_kio_chain(game, node, kio_rem, max_steps=5, excluded_owners=kio_excl):
+                    if cand_n in sancts or (not allow_any_target and cand_n not in my_nodes):
+                        continue
+                    if not can_reach_kio_fast(
+                        game, ship, here, cand_n, saved_wps, max_direct_s=max_direct_s, max_wp_s=max_wp_s
+                    ):
+                        continue
+                    c_my_eta, _ = my_best_eta(game, ship, here, cand_n, saved_wps)
+                    if c_my_eta <= cand_kio_eta + 25:
+                        return (sh, cand_n, True, kio_rem, c_my_eta, cand_kio_eta)
+        else:
+            if (allow_any_target or node in my_nodes) and fast_here and my_eta <= 35:
+                return (sh, node, False, 0.0, my_eta, 0.0)
+    return None
+
+
+def intercept_kio(game, saved_wps, enabled=None, allow_any_target=False, max_direct_s=90.0,
+                  max_wp_s=75.0, max_chase=4):
+    """Intercetta gratis MFNB #134 solo quando è raggiungibile in fretta o c'è un jump vicino."""
+    del enabled
+    sancts = game.sanctuaries()
+    kio_excl = game.kio_unattackable_owners()
+    for step in range(max_chase):
+        my_nodes = {n for n, o in game.ownership().items() if o == game.player_id}
+        s_now = game.ship()
+        here = s_now["current_node_id"]
+        plan = _pick_kio_intercept_plan(
+            game, s_now, here, saved_wps, my_nodes, sancts,
+            allow_any_target=allow_any_target, max_direct_s=max_direct_s, max_wp_s=max_wp_s, kio_excl=kio_excl,
+        )
+        if not plan:
+            return True
+        target_sh, node, is_ambush, kio_rem, my_eta, kio_eta = plan
+        track_id = target_sh["id"]
+        if is_ambush:
+            if node == here:
+                wait_a = min(max(5.0, kio_eta - 5.0), 35.0)
+                log.info("In posizione su %s per imboscata gratis a Kio (~%.0fs): attendo %.0fs",
+                         node, kio_eta, wait_a)
+                time.sleep(wait_a)
+                continue
+            log.info("Imboscata veloce a Kio su %s (noi ~%.0fs vs Kio ~%.0fs)", node, my_eta, kio_eta)
+            go(game, node, saved_wps, desired_wps=None, reoptimize=False,
+               track_ship_id=track_id, track_node=target_sh.get("next_hop_node_id"))
+            continue
+
+        stato = f"in volo -> {node} ({kio_rem:.0f}s vs noi ~{my_eta:.0f}s)" if target_sh.get("next_hop_node_id") else f"ferma su {node} (noi ~{my_eta:.0f}s)"
+        log.info("Intercetto gratis %s (%s, step %d/%d) -> nodo %s",
+                 target_sh.get("name") or track_id, stato, step + 1, max_chase, node)
+        arrived = go(game, node, saved_wps, desired_wps=None, reoptimize=False, track_ship_id=track_id)
+        if not arrived:
+            continue
+        max_wait_land = 150.0 if allow_any_target else 90.0
+        land_deadline = time.time() + max_wait_land
+        while time.time() < land_deadline:
+            try:
+                sh_now = game.c.get(f"/api/ships/{track_id}")
+            except ApiError:
+                vis_now = [sh for sh in game.visible_ships() if sh.get("id") == track_id]
+                sh_now = vis_now[0] if vis_now else None
+            if not sh_now or not game.is_kio_active_threat(sh_now):
+                break
+            if sh_now.get("current_node_id") == node and sh_now.get("next_hop_node_id") is None:
+                break
+            if sh_now.get("next_hop_node_id") != node:
+                break
+            rem = max(0, int((sh_now.get("arrival_epoch_seconds") or 0) - time.time()))
+            if rem > max_wait_land:
+                break
+            wait_s = 3 if rem == 0 else min(rem + 2, 15)
+            log.info("Arrivato in anticipo su %s: attendo %ss l'atterraggio di MFNB #%s", node, wait_s, track_id)
+            time.sleep(wait_s)
+
+        enemies = [
+            sh for sh in game.detected_ships(node)
+            if ("mfnb" in (sh.get("name") or "").lower() or sh.get("owner_id") == KIO_OWNER_ID)
+            and (sh.get("hp") or 0) > 1
+        ]
+        if enemies:
+            ok = game.clear_kio_mfnb(node)
+            s_after = game.ship()
+            if s_after["hp"] < s_after["hull"]:
+                game.repair()
+            if ok:
+                log.info("MFNB #%s sconfitta su %s! Torno subito alle conquiste pianeti", track_id, node)
+                return True
+            return False
+        log.info("MFNB #%s non presente/già a 1 HP su %s: torno al giro", track_id, node)
+        return True
+    return True
+
+
+RED_INDEX = 2      # palette mappa: zs[1] = '#e23a3a' (rosso, es. djjeck owner_id=2)
+YELLOW_INDEX = 4   # palette mappa: zs[3] = '#e8d22e' (giallo); i pianeti liberi sono bianchi (gaia '#ffffff')
+KIO_OWNER_ID = -3  # NPC Kio (owner_id=-3, qualsiasi colore sulla mappa)
+ALL_COLORS = ("white", "yellow", "red", "kio")
+
+
+def owner_color_index(game, owner_id, own):
+    """Colore come lo disegna la mappa del client: il client conosce solo il color_index
+    dei MIEI pianeti (carica solo ?owner_id=<me>), quindi gli altri giocatori usano il
+    colore di ripiego per id: palette[(id-1)%12] -> id 4, 16, 28... = giallo."""
+    if owner_id == game.player_id:
+        return game.me.get('color_index') or ((owner_id - 1) % 12) + 1
+    return ((owner_id - 1) % 12) + 1
+
+
+def classify(game):
+    """({'white': [...], 'yellow': [...], 'red': [...], 'kio': [...]}, sorgenti_gray)."""
+    own = game.ownership()
+    sancts = game.sanctuaries()
+    g = game.graph()
+    mine = game.my_planets()
+    by_color = {c: [] for c in ALL_COLORS}
+    sources = []
+    for nid, n in g.items():
+        if not n.get('p') or nid in sancts:
+            continue
+        owner = own.get(nid)
+        if owner == game.player_id:
+            if mine.get(nid, {}).get('ball_color') == 'gray':
+                sources.append(nid)
+        elif owner is None:
+            by_color["white"].append(nid)
+        elif owner == KIO_OWNER_ID:
+            by_color["kio"].append(nid)
+        elif owner > 0:
+            ci = owner_color_index(game, owner, own)
+            if ci == YELLOW_INDEX:
+                by_color["yellow"].append(nid)
+            elif ci == RED_INDEX:
+                by_color["red"].append(nid)
+    return by_color, sources
+
+
+def plan_tour(game, here, targets, saved_wps=None, ship=None):
+    """Pianifica il percorso più breve (in tempo stimato, includendo i jump sui waypoint)."""
+    if not targets:
+        return [], 0.0, {}
+    target_list = list(targets)
+    n_t = len(target_list)
+    here_idx = n_t
+    nodes_list = target_list + [here]
+    all_costs = {u: path_costs(game, u) for u in set(nodes_list)}
+    ship = ship or {"engine_speed": 6, "jump_cooldown_until": 0}
+    wait_cd = max(0.0, (ship.get("jump_cooldown_until") or 0) - time.time())
+    spd = max(1, ship.get("engine_speed") or 6)
+    hop_risk = 0.08 * max(0.15, 1.0 - 0.05 * spd) * 600.0
+    scale = 7.5 / spd
+    jump_cd = game.jump_cooldown_secs
+
+    wp_best = [1e18] * n_t
+    wp_best_hop = [1e18] * n_t
+    if saved_wps:
+        wp_d = {w: path_costs(game, w) for w in saved_wps}
+        for j, v in enumerate(target_list):
+            best_s, best_sh = 1e18, 1e18
+            for w in saved_wps:
+                pair = wp_d[w].get(v)
+                if pair is not None:
+                    base_s = pair[0] * scale
+                    if base_s < best_s:
+                        best_s = base_s
+                    risk_s = base_s + pair[1] * hop_risk
+                    if risk_s < best_sh:
+                        best_sh = risk_s
+            wp_best[j] = best_s
+            wp_best_hop[j] = best_sh
+
+    dir_mat = []
+    nn_mat = []
+    for u in nodes_list:
+        uc = all_costs[u]
+        d_row = []
+        n_row = []
+        for v in target_list:
+            pair = uc.get(v)
+            if pair is None:
+                d_row.append(1e18)
+                n_row.append(1e18)
+            else:
+                ds = pair[0] * scale
+                d_row.append(ds)
+                n_row.append(ds + pair[1] * hop_risk)
+        dir_mat.append(d_row)
+        nn_mat.append(n_row)
+
+    # 1) Nearest Neighbor
+    rem = list(range(n_t))
+    tour_idx = []
+    cur = here_idx
+    while rem:
+        row = nn_mat[cur]
+        cd = wait_cd if cur == here_idx else jump_cd
+        min_gain = 45.0 if cd == 0.0 else 25.0
+        nxt = min(rem, key=lambda j: (cd + wp_best_hop[j]) if (cd + wp_best_hop[j] + min_gain < row[j]) else row[j])
+        tour_idx.append(nxt)
+        rem.remove(nxt)
+        cur = nxt
+
+    def eval_from(seq, i0, t0_val, cd0_val):
+        t = t0_val
+        cd = cd0_val
+        u = here_idx if i0 == 0 else seq[i0 - 1]
+        for k in range(i0, n_t):
+            v = seq[k]
+            ds = dir_mat[u][v]
+            ws = wp_best[v]
+            mg = 90.0 if cd == 0.0 else 60.0
+            if ws < 1e17 and cd + ws + mg < ds:
+                t += cd + ws
+                cd = jump_cd - ws if jump_cd > ws else 0.0
+            else:
+                t += ds
+                cd = cd - ds if cd > ds else 0.0
+            u = v
+        return t
+
+    # 2) 2-opt con riuso del prefisso e matrice tempi precalcolata
+    best_tot = eval_from(tour_idx, 0, 0.0, wait_cd)
+    max_passes = 2 if n_t > 80 else 4
+    for _ in range(max_passes):
+        improved = False
+        for i in range(n_t - 1):
+            pt, pcd = 0.0, wait_cd
+            pu = here_idx
+            for k in range(i):
+                pv = tour_idx[k]
+                ds = dir_mat[pu][pv]
+                ws = wp_best[pv]
+                mg = 90.0 if pcd == 0.0 else 60.0
+                if ws < 1e17 and pcd + ws + mg < ds:
+                    pt += pcd + ws
+                    pcd = jump_cd - ws if jump_cd > ws else 0.0
+                else:
+                    pt += ds
+                    pcd = pcd - ds if pcd > ds else 0.0
+                pu = pv
+            for j in range(i + 1, n_t):
+                cand = tour_idx[:i] + tour_idx[i:j + 1][::-1] + tour_idx[j + 1:]
+                ct = eval_from(cand, i, pt, pcd)
+                if ct + 1e-6 < best_tot:
+                    tour_idx, best_tot = cand, ct
+                    improved = True
+                    break
+        if not improved:
+            break
+
+    return [target_list[i] for i in tour_idx], best_tot, all_costs
+
+
+def pick_best_source(game, here, next_target, sources, all_costs, saved_wps=None, ship=None):
+    """Trova la fonte di grey ball che minimizza il tempo totale (inclusi eventuali jump sui waypoint)."""
+    best = None
+    here_costs = all_costs.get(here) or path_costs(game, here)
+    ship = ship or {"engine_speed": 6, "jump_cooldown_until": 0}
+    wait_cd = max(0.0, (ship.get("jump_cooldown_until") or 0) - time.time())
+    for src in sources:
+        d1 = here_costs.get(src, (1e18, 0))[0]
+        if d1 >= 1e18:
+            continue
+        t1 = est_travel_secs(d1, ship)
+        if saved_wps:
+            wp_d1 = min((path_costs(game, w).get(src, (1e18, 0))[0] for w in saved_wps), default=1e18)
+            t1_wp = wait_cd + est_travel_secs(wp_d1, ship)
+            if t1_wp + 60.0 < t1:
+                t1 = t1_wp
+        d2 = path_costs(game, src).get(next_target, (1e18, 0))[0]
+        t2 = est_travel_secs(d2, ship)
+        tot = t1 + t2
+        if best is None or tot < best[0]:
+            best = (tot, src)
+    return best
+
+
+def build_checkpoints(game, here, tour, by_color, sources, all_costs, gray_qty, hold, est_step_cost,
+                      saved_wps=None, ship=None):
+    """Simula il tour e inserisce i checkpoint ottimali di ricarica grey ball."""
+    plan = []
+    cur = here
+    sim_gray = gray_qty
+    claimed = 0
+    for idx, pid in enumerate(tour):
+        is_white = pid in by_color["white"]
+        is_gray = game.planet(pid).get("ball_color") == "gray"
+        if is_white:
+            step_cost = game.estimated_claim_cost(offset=claimed)
+            min_needed = step_cost
+            claimed += 1
+        else:
+            step_cost = est_step_cost
+            min_needed = max(hold * AMMO_MIN_RATIO, est_step_cost * 2)
+
+        # Ricarica prima di 'pid' se non bastano le ball (a meno che 'pid' stesso dia gray dopo conquista)
+        can_self_refill = (not is_white) and is_gray and sim_gray >= est_step_cost * 2
+        if sim_gray < min_needed and not can_self_refill and sources and step_cost <= hold:
+            best = pick_best_source(game, cur, pid, sources, all_costs,
+                                    saved_wps=saved_wps if idx == 0 else None,
+                                    ship=ship if idx == 0 else None)
+            if best:
+                plan.append(("refill", best[1], best[0]))
+                sim_gray = hold
+                cur = best[1]
+
+        plan.append(("visit", pid, step_cost, is_white, is_gray))
+        sim_gray = max(0, sim_gray - step_cost)
+        if not is_white and is_gray:
+            sim_gray = hold
+        cur = pid
+    return plan
+
+
+def can_reach_kio_fast(game, ship, here, target_node, saved_wps, max_direct_s=90.0, max_wp_s=75.0):
+    """True se `target_node` è raggiungibile rapidamente (diretto o tramite jump su un waypoint vicino)."""
+    direct_s = est_travel_secs(path_costs(game, here).get(target_node, (1e18, 0))[0], ship)
+    if direct_s <= max_direct_s:
+        return True
+    if saved_wps and ship.get("energy", 0) >= 200 and ship.get("next_hop_node_id") is None:
+        wait_cd = max(0.0, (ship.get("jump_cooldown_until") or 0) - time.time())
+        if wait_cd <= max_wp_s:
+            for wp in saved_wps:
+                wp_s = wait_cd + est_travel_secs(path_costs(game, wp).get(target_node, (1e18, 0))[0], ship)
+                if wp_s <= max_wp_s:
+                    return True
+    return False
+
+
+def has_fast_kio_intercept(game, ship, here, saved_wps, my_nodes, sanctuaries, *, allow_any_target=False,
+                           max_direct_s=90.0, max_wp_s=75.0):
+    """True se esiste un'astronave attiva di Kio intercettabile velocemente (senza perdere priorità conquiste)."""
+    return _pick_kio_intercept_plan(
+        game, ship, here, saved_wps, my_nodes, sanctuaries,
+        allow_any_target=allow_any_target, max_direct_s=max_direct_s, max_wp_s=max_wp_s,
+    ) is not None
+
+
+def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioritize_djjeck=False):
+    game.sync_galaxy_version()
+    s = game.ship()
+    here = s['current_node_id']
+    gray_qty = game.ship_gray()
+    by_color, sources = classify(game)
+    claim_cost = game.estimated_claim_cost()
+
+    enabled = set(active_targets)
+    if prioritize_djjeck:
+        enabled.add("red")
+    if "white" in enabled and (time.time() < game.skip_whites_until or claim_cost > s['hold']):
+        if by_color["white"]:
+            log.info('Escludo %d pianeti bianchi (costo claim ~%d > stiva %d o in pausa)',
+                     len(by_color["white"]), claim_cost, s['hold'])
+        enabled.discard("white")
+
+    raw_targets = [nid for c in ALL_COLORS if c in enabled for nid in by_color[c]]
+    log.info('Stato nave: nodo=%s hp=%s/%s gray=%s/%s energy=%s/%s jump_cd=%.0fs stamina_cd=%.0fs | bianchi=%d gialli=%d rossi=%d kio=%d fonti=%d | attivi=%s',
+             here, s['hp'], s['hull'], gray_qty, s['hold'], s.get('energy', 0), s.get('battery_capacity', 1200),
+             max(0.0, (s.get('jump_cooldown_until') or 0) - time.time()), game.attack_wait_secs(s),
+             len(by_color["white"]), len(by_color["yellow"]), len(by_color["red"]), len(by_color["kio"]),
+             len(sources), ",".join(c for c in ALL_COLORS if c in enabled) or "nessuno")
+
+    if s['hp'] < s['hull'] * HULL_MIN_RATIO:
+        game.repair()
+
+    vis_ships = game.visible_ships()
+    occupied_by = {}
+    for sh in vis_ships:
+        if sh.get("next_hop_node_id") is None and sh.get("current_node_id") is not None:
+            occupied_by.setdefault(sh["current_node_id"], set()).add(sh.get("owner_id"))
+
+    saved_wps = {w["node_id"] for w in game.waypoints()}
+    desired_wps = compute_target_waypoints(game, MAX_CUSTOM_WAYPOINTS, reoptimize=reoptimize_wps)
+    maybe_save_waypoint(game, desired_wps, saved_wps, reoptimize=reoptimize_wps)
+
+    unattackable = game.allied_owners | game.unattackable_owners()
+    djjeck_count = len(by_color["red"])
+    if "red" in enabled and 2 not in unattackable:
+        if djjeck_count > 33:
+            if not game.djjeck_purge:
+                log.warning("PRIORITÀ DJJECK ATTIVA: djjeck ha %d pianeti (>33, target <=29 sotto soglia 37). "
+                            "Conquisto i suoi pianeti!", djjeck_count)
+            game.djjeck_purge = True
+        elif djjeck_count <= 29:
+            if game.djjeck_purge:
+                log.info("PRIORITÀ DJJECK COMPLETATA (%d pianeti <= 29): raccolgo eventuali suoi pianeti vicini poi torno al giro normale!",
+                         djjeck_count)
+                game.djjeck_cleanup = True
+            game.djjeck_purge = False
+    else:
+        game.djjeck_purge = False
+        game.djjeck_cleanup = False
+
+    own_map = game.ownership()
+    my_nodes = {n for n, o in own_map.items() if o == game.player_id}
+    sancts = game.sanctuaries()
+    game.known_kio_planets = set(by_color["kio"])
+    game.known_my_planets = my_nodes
+    needed_wps = [w for w in desired_wps if w not in saved_wps] if reoptimize_wps else []
+    if reoptimize_wps and needed_wps:
+        log.info('Riottimizzazione waypoint attiva: %d nuovi waypoint da sostituire (%s)',
+                 len(needed_wps), needed_wps[:6])
+
+    valid_targets = []
+    kio_set = set(by_color["kio"])
+    for cand in raw_targets:
+        if cand in game.skip or time.time() < game.skip_until.get(cand, 0):
+            continue
+        cand_owner = own_map.get(cand)
+        if cand_owner in unattackable:
+            continue
+        p = game.planet(cand)
+        if p.get('is_sanctuary'):   # inconquistabile
+            log.info('Salto %s: santuario', cand)
+            game.skip.add(cand)
+            continue
+        if p.get('is_capital'):
+            if cand_owner == KIO_OWNER_ID:
+                # L'ultimo pianeta di Kio diventa capitale provvisoria, ma torna conquistabile appena Kio si espande
+                log.info('Salto %s: capitale provvisoria Kio', cand)
+            else:
+                log.info('Salto %s: capitale', cand)
+                game.skip.add(cand)
+            continue
+        if cand in occupied_by:
+            # Sui pianeti di Kio ignoriamo solo le sue navi difensive (-3); su tutti gli altri evitiamo chiunque
+            owners_here = occupied_by[cand]
+            if cand not in kio_set or any(o != KIO_OWNER_ID for o in owners_here):
+                log.info('Salto %s (%s): navicella presente sul pianeta', cand, p.get('name'))
+                continue
+        valid_targets.append(cand)
+
+    # Priorità: --prioritize-djjeck (tutti i rossi); poi djjeck (>33 -> <=29); poi giro normale con cuscinetto Kio
+    tour_candidates = valid_targets
+    red_set = set(by_color["red"])
+    red_targets = [nid for nid in valid_targets if nid in red_set]
+    priority_mode = False
+    if prioritize_djjeck and red_targets:
+        log.info("Priorità totale @djjeck (--prioritize-djjeck): conquisto tutti i %d pianeti rossi!",
+                 len(red_targets))
+        tour_candidates = red_targets
+        priority_mode = True
+    elif game.djjeck_purge:
+        if red_targets:
+            kio_ships_now = game.kio_ships()
+            kio_nodes = [
+                sh.get("next_hop_node_id") or sh.get("current_node_id")
+                for sh in kio_ships_now
+                if sh.get("next_hop_node_id") or sh.get("current_node_id")
+            ]
+            far_reds = red_targets
+            if kio_nodes:
+                kio_pc = path_costs(game, kio_nodes[0])
+                kio_aim = {sh.get("next_hop_node_id") for sh in kio_ships_now if sh.get("next_hop_node_id")}
+                cand_far = [
+                    nid for nid in red_targets
+                    if nid not in kio_aim and kio_pc.get(nid, (1e18, 0))[0] > 125
+                ]
+                if cand_far:
+                    far_reds = cand_far
+                    if len(far_reds) < len(red_targets):
+                        log.info("Lascio %d pianeti di djjeck vicino a Kio (li attacca Kio gratis!)",
+                                 len(red_targets) - len(far_reds))
+            log.info("Modalità priorità djjeck: %d bersagli rossi disponibili (totale djjeck=%d, target <=29)",
+                     len(far_reds), djjeck_count)
+            tour_candidates = far_reds
+            priority_mode = True
+    elif game.djjeck_cleanup:
+        here_pc = path_costs(game, here)
+        near_reds = [
+            nid for nid in valid_targets
+            if nid in red_set and est_travel_secs(here_pc.get(nid, (1e18, 0))[0], s) <= 180
+        ]
+        if near_reds:
+            log.info("Pulizia post-djjeck: prendo %d suoi pianeti ancora vicini (<=180s)", len(near_reds))
+            tour_candidates = near_reds
+            priority_mode = True
+        else:
+            game.djjeck_cleanup = False
+    elif "kio" in enabled and len(valid_targets) >= 6:
+        kio_nodes = [
+            sh.get("next_hop_node_id") or sh.get("current_node_id")
+            for sh in game.kio_ships()
+            if sh.get("next_hop_node_id") or sh.get("current_node_id")
+        ]
+        if kio_nodes:
+            kio_pc = path_costs(game, kio_nodes[0])
+            far_targets = [
+                nid for nid in valid_targets
+                if nid in kio_set or kio_pc.get(nid, (1e18, 0))[0] > 125
+            ]
+            if far_targets:
+                if len(far_targets) < len(valid_targets):
+                    log.info("Cuscinetto Kio (%s): lascio %d pianeti vicini a Kio come esca e parto dai più lontani",
+                             kio_nodes[0], len(valid_targets) - len(far_targets))
+                tour_candidates = far_targets
+
+    if not priority_mode and reoptimize_wps and needed_wps:
+        here_pc = path_costs(game, here)
+        near_wps = [
+            (est_travel_secs(here_pc.get(wp, (1e18, 0))[0], s), wp)
+            for wp in needed_wps
+        ]
+        near_wps = [(sec, wp) for sec, wp in near_wps if sec <= 90]
+        if near_wps:
+            wp_sec, wp_near = min(near_wps)
+            log.info("Waypoint %s molto vicino (~%.0fs): lo imposto al volo!", wp_near, wp_sec)
+            if go(game, wp_near, saved_wps, desired_wps, reoptimize=reoptimize_wps):
+                return
+
+    tour_nodes = list(dict.fromkeys(tour_candidates))
+    stamina_wait = game.attack_wait_secs(s)
+
+    # Intercettazione opportunistica gratis di Kio con cariche pronte solo se rapidissima e su nostri pianeti
+    if tour_nodes and stamina_wait <= 60 and "kio" in enabled and not game.djjeck_purge:
+        if has_fast_kio_intercept(game, s, here, saved_wps, my_nodes, sancts,
+                                  allow_any_target=False, max_direct_s=90.0, max_wp_s=75.0):
+            intercept_kio(game, saved_wps, enabled=enabled, allow_any_target=False,
+                          max_direct_s=90.0, max_wp_s=75.0)
+            return
+
+    if tour_nodes and stamina_wait > 60:
+        if reoptimize_wps and needed_wps:
+            tour_wp, _, _ = plan_tour(game, here, needed_wps, saved_wps=saved_wps, ship=s)
+            wp_next = tour_wp[0]
+            log.info("Stamina in ricarica (~%.0fs): sfrutto l'attesa per impostare waypoint %s", stamina_wait, wp_next)
+            go(game, wp_next, saved_wps, desired_wps, reoptimize=reoptimize_wps)
+            return
+        if "kio" in enabled and has_fast_kio_intercept(
+            game, s, here, saved_wps, my_nodes, sancts,
+            allow_any_target=True, max_direct_s=200.0, max_wp_s=150.0,
+        ):
+            log.info("Stamina in ricarica (~%.0fs): intercetto gratis MFNB #134 facilmente raggiungibile!", stamina_wait)
+            intercept_kio(game, saved_wps, enabled=enabled, allow_any_target=True,
+                          max_direct_s=200.0, max_wp_s=150.0)
+            return
+        low_planets = [
+            nid for nid, mp in game.my_planets().items()
+            if (mp.get("level") or 0) < 5 and time.time() >= game.skip_until.get(nid, 0)
+        ]
+        if low_planets and os.getenv("UPGRADE_MY_PLANETS", "1").lower() not in ("0", "false", "no"):
+            tour_up, _, _ = plan_tour(game, here, low_planets, saved_wps=saved_wps, ship=s)
+            up = tour_up[0]
+            log.info("Stamina in ricarica (~%.0fs): sfrutto l'attesa per potenziare %s a livello 5", stamina_wait, up)
+            go(game, up, saved_wps, desired_wps, reoptimize=reoptimize_wps)
+            if not game.terraform(up, max_level=5):
+                game.skip_until[up] = time.time() + 900
+            return
+        if gray_qty < s["hold"] * 0.85 and sources:
+            non_empty = [src for src in sources if game.planet_inventory_gray(src) > 0]
+            if non_empty:
+                tour_src, _, _ = plan_tour(game, here, non_empty, saved_wps=saved_wps, ship=s)
+                src = tour_src[0]
+                log.info("Stamina in ricarica (~%.0fs): sfrutto l'attesa per ricaricare palle grigie @ %s",
+                         stamina_wait, src)
+                go(game, src, saved_wps, desired_wps, reoptimize=reoptimize_wps)
+                game.load_gray(src)
+                return
+
+    if not tour_nodes and "kio" in enabled and has_fast_kio_intercept(
+        game, s, here, saved_wps, my_nodes, sancts,
+        allow_any_target=True, max_direct_s=200.0, max_wp_s=150.0,
+    ):
+        intercept_kio(game, saved_wps, enabled=enabled, allow_any_target=True,
+                      max_direct_s=200.0, max_wp_s=150.0)
+        return
+    if not tour_nodes and reoptimize_wps and needed_wps:
+        tour_wp, tot_wp, _ = plan_tour(game, here, needed_wps, saved_wps=saved_wps, ship=s)
+        wp_next = tour_wp[0]
+        log.info("Nessun pianeta nemico rimasto: imposto waypoint mancante %s (~%.0fs totali)", wp_next, tot_wp)
+        go(game, wp_next, saved_wps, desired_wps, reoptimize=reoptimize_wps)
+        return
+    if not tour_nodes:
+        low_planets = [
+            nid for nid, mp in game.my_planets().items()
+            if (mp.get("level") or 0) < 5 and time.time() >= game.skip_until.get(nid, 0)
+        ]
+        if low_planets and os.getenv("UPGRADE_MY_PLANETS", "1").lower() not in ("0", "false", "no"):
+            tour_up, tot_up, _ = plan_tour(game, here, low_planets, saved_wps=saved_wps, ship=s)
+            up = tour_up[0]
+            mp = game.planet(up, refresh=True)
+            log.info('Fine giro: %d pianeti propri sotto livello 5 (%s). Potenzio %s (%s, lv=%s), ~%.0fs totali',
+                     len(low_planets), tour_up[:6], up, mp.get('name'), mp.get('level'), tot_up)
+            go(game, up, saved_wps, desired_wps, reoptimize=reoptimize_wps)
+            if not game.terraform(up, max_level=5):
+                log.warning('Terraform su %s incompleto: pausa 15 min prima di riprovare', up)
+                game.skip_until[up] = time.time() + 900
+            return
+        log.info('Nessun bersaglio valido (%s): attendo 60s', ",".join(sorted(enabled)))
+        game.reload_galaxy()
+        time.sleep(60)
+        return
+
+    cur_set = set(valid_targets)
+    if game.known_targets:
+        added = cur_set - game.known_targets
+        if added:
+            log.info('Rilevati %d nuovi pianeti (%s): %s -> ricalcolo percorso!',
+                     len(added), ",".join(sorted(enabled)), sorted(added))
+    game.known_targets = cur_set
+
+    tour, total_cost, all_costs = plan_tour(game, here, tour_nodes, saved_wps=saved_wps, ship=s)
+    t = tour[0]
+    valid_set = set(valid_targets)
+    kind = next((c for c in ALL_COLORS if t in by_color[c]), "waypoint") if t in valid_set else "waypoint"
+
+    est_step_cost = int(os.getenv("EST_BALLS_PER_CONQUEST", "6000"))
+    plan = build_checkpoints(game, here, tour, by_color, sources, all_costs, gray_qty, s['hold'],
+                             est_step_cost, saved_wps=saved_wps, ship=s)
+    n_refills = sum(1 for step in plan if step[0] == "refill")
+    steps_fmt = []
+    for step in plan[:10]:
+        if step[0] == "refill":
+            steps_fmt.append(f"[RIFORNIMENTO@{step[1]}]")
+        else:
+            _, pid, scost, is_w, is_g = step
+            tag = "(claim~" + str(scost) + ")" if is_w else ("(G)" if is_g else "")
+            steps_fmt.append(f"{pid}{tag}")
+    preview = " -> ".join(steps_fmt)
+    if len(plan) > 10:
+        preview += f" -> ... (+{len(plan) - 10})"
+    log.info('Percorso ottimale (%d pianeti, %d checkpoint gray, tempo stimato ~%.0fs): %s',
+             len(tour), n_refills, total_cost, preview)
+
+    # Se il primo step pianificato è un checkpoint di rifornimento, eseguilo ora
+    if plan and plan[0][0] == "refill":
+        src = plan[0][1]
+        if game.planet_inventory_gray(src) > 0:
+            log.info('Checkpoint ricarica @ %s (detour %.0f)', src, plan[0][2])
+            if go(game, src, saved_wps, desired_wps, reoptimize=reoptimize_wps):
+                game.load_gray(src)
+        else:
+            # fallback su qualsiasi fonte disponibile con inventario > 0
+            for _, alt in sorted((pick_best_source(game, here, t, [x], all_costs)[0], x) for x in sources):
+                if game.planet_inventory_gray(alt) > 0:
+                    log.info('Checkpoint ricarica @ %s (fonte %s vuota)', alt, src)
+                    if go(game, alt, saved_wps, desired_wps, reoptimize=reoptimize_wps):
+                        game.load_gray(alt)
+                    break
+
+    log.info('Prossima tappa: %s (%s) costo %.0f, %s salti', t, kind, *all_costs[here].get(t, (0, 0)))
+
+    if reoptimize_wps and needed_wps:
+        s_cur = game.ship()
+        cur_n = s_cur["current_node_id"]
+        _, j_wp = my_best_eta(game, s_cur, cur_n, t, saved_wps)
+        if j_wp is None:
+            needed_set = set(needed_wps)
+            for hop in shortest_path_nodes(game, cur_n, t)[1:-1]:
+                if hop in needed_set:
+                    log.info("Waypoint %s sulla strada verso %s: lo salvo di passaggio!", hop, t)
+                    if go(game, hop, saved_wps, desired_wps, reoptimize=reoptimize_wps):
+                        if hop in valid_set:
+                            conquer_on_route(game, hop, enabled)
+                        return
+                    break
+
+    if "red" in enabled and kind != "red":
+        s_cur = game.ship()
+        cur_n = s_cur["current_node_id"]
+        _, j_wp = my_best_eta(game, s_cur, cur_n, t, saved_wps)
+        if j_wp is None:
+            for hop in shortest_path_nodes(game, cur_n, t)[1:-1]:
+                if hop in red_set and hop in valid_set:
+                    log.info("Pianeta di djjeck (%s) sulla strada verso %s: lo conquisto al volo!", hop, t)
+                    if go(game, hop, saved_wps, desired_wps, reoptimize=reoptimize_wps):
+                        conquer_on_route(game, hop, {"red"})
+                        return
+                    break
+
+    if not go(game, t, saved_wps, desired_wps, reoptimize=reoptimize_wps, watch_kio=False):
+        return
+    if kind == 'waypoint':
+        log.info('Tappa solo waypoint %s completata, proseguo il giro', t)
+        return
+    ok = False
+    if kind == 'white':
+        try:
+            game.claim(t)            # libero: claim + nome insulto [REDACTED]#189
+            ok = True
+        except ApiError as e:
+            log.error('Claim fallito: %s', e)
+            msg = e.message.lower()
+            if any(w in msg for w in ('ball', 'enough', 'insufficient', 'cost', 'afford')):
+                log.warning('Claim troppo costoso (%s): sospendo i pianeti bianchi per 30 min', e.message)
+                game.skip_whites_until = time.time() + 1800
+            else:
+                game.skip.add(t)
+    else:
+        if kind == 'kio' and not game.clear_kio_mfnb(t):
+            ok = False
+        else:
+            ok = bool(game.conquer(t))
+        if ok:
+            try:
+                game.rename(t)
+            except ApiError as e:
+                log.warning('Rinomina %s fallita: %s', t, e.message)
+    if ok:
+        p_now = game.planet(t, refresh=True)
+        if p_now.get("ball_color") == "gray":
+            game.load_gray_if_any(t)
+        if kind in TERRAFORM_COLORS or (p_now.get("level") or 0) < 5:
+            log.info('Pianeta %s a livello %s < 5: potenzio fino a livello 5 prima di ripartire',
+                     t, p_now.get('level'))
+            game.terraform(t, max_level=5)
+        if kind == 'white':
+            game.reload_galaxy()     # la mappa si espande con nuovi pianeti bianchi
+    s_after = game.ship()
+    if s_after["hp"] < s_after["hull"]:
+        game.repair()
+
+
+def parse_targets(raw):
+    items = [x.strip().lower() for x in raw.split(",") if x.strip()]
+    if "all" in items:
+        return list(ALL_COLORS)
+    invalid = [x for x in items if x not in ALL_COLORS]
+    if invalid or not items:
+        raise argparse.ArgumentTypeError(f"Valori validi: {', '.join(ALL_COLORS)}, all (ricevuto: {raw!r})")
+    return items
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Bot Norelec: conquista e gestione pianeti.")
+    parser.add_argument(
+        "targets_pos",
+        nargs="?",
+        type=parse_targets,
+        help="Scorciatoia posizionale per --targets (es: yellow,red)",
+    )
+    parser.add_argument(
+        "-t", "--targets",
+        type=parse_targets,
+        default=None,
+        help="Tipi di pianeta da prendere: white, yellow, red, kio, all (default: yellow,kio; rossi e white esclusi)",
+    )
+    parser.add_argument("-u", "--username", help="Username di gioco (sovrascrive GAME_USERNAME in .env)")
+    parser.add_argument("-p", "--password", help="Password di gioco (sovrascrive GAME_PASSWORD in .env)")
+    parser.add_argument("--setup-waypoints", action="store_true",
+                        help="Visita e salva subito tutti i waypoint mancanti prima di iniziare le conquiste")
+    parser.add_argument("--reoptimize-waypoints", action="store_true",
+                        help="Ricalcola i 16 waypoint custom ottimali e li sostituisce uno alla volta mentre conquista")
+    parser.add_argument("--prioritize-djjeck", action="store_true",
+                        help="Dà priorità assoluta a conquistare tutti i pianeti di djjeck (red) prima di ogni altro target")
+    args = parser.parse_args()
+    if args.targets is None:
+        args.targets = args.targets_pos or parse_targets(os.getenv("BOT_TARGETS", "yellow,kio"))
+    reopt = args.reoptimize_waypoints or os.getenv("REOPTIMIZE_WAYPOINTS", "").lower() in ("1", "true", "yes")
+    prio_djjeck = args.prioritize_djjeck or os.getenv("PRIORITIZE_DJJECK", "").lower() in ("1", "true", "yes")
+
+    logging.basicConfig(level=logging.INFO, stream=sys.stdout,
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    signal.signal(signal.SIGINT, _sig)
+    signal.signal(signal.SIGTERM, _sig)
+    client = Client(os.getenv("GAME_URL", "https://norelecbot.norelec.it/"), Auth(args.username, args.password))
+    game = Game(client)
+    log.info("Loggato come %s (id %s), nave %s | target selezionati: %s | reoptimize_wp=%s | prioritize_djjeck=%s",
+             game.me["username"], game.player_id, game.ship_id, ",".join(args.targets), reopt, prio_djjeck)
+    if args.setup_waypoints:
+        saved = {w["node_id"] for w in game.waypoints()}
+        desired = compute_target_waypoints(game, MAX_CUSTOM_WAYPOINTS, reoptimize=reopt)
+        missing = [w for w in desired if w not in saved]
+        if missing:
+            tour_wp, _, _ = plan_tour(game, game.ship()["current_node_id"], missing)
+            log.info("Setup waypoint (%d mancanti): %s", len(tour_wp), tour_wp)
+            for wp in tour_wp:
+                if stop or (game.waypoint_limit_reached and not reopt):
+                    break
+                go(game, wp, saved, desired, reoptimize=reopt)
+                saved = {w["node_id"] for w in game.waypoints()}
+    while not stop:
+        try:
+            cycle(game, args.targets, reoptimize_wps=reopt, prioritize_djjeck=prio_djjeck)
+        except ApiError as e:
+            log.error("Errore API: %s — pausa 30s", e)
+            time.sleep(30)
+        except Exception:
+            log.exception("Errore inatteso — pausa 30s")
+            time.sleep(30)
+    log.info("Bot terminato")
+
+
+if __name__ == "__main__":
+    main()

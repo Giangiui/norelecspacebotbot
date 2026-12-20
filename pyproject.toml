@@ -1,0 +1,13 @@
+[project]
+name = "norelecbot"
+version = "0.1.0"
+description = "Bot HTTP standalone per norelecbot.norelec.it"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "curl_cffi>=0.10.0",
+    "python-dotenv>=1.0.0",
+]
+
+[project.scripts]
+norelecbot = "bot.main:main"
