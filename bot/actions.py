@@ -342,8 +342,9 @@ class Game:
         need_energy = cap * energy_frac
         energy_wait = 0.0
         if e < need_energy:
+            # energia guadagnata al secondo da fermi (il server la applica secondo per secondo)
             net = max(1, (s.get("generator_production") or 60) - (s.get("energy_consumption_idle") or 30))
-            energy_wait = max(5.0, ((need_energy - e) / net) * 15.0)
+            energy_wait = max(1.0, (need_energy - e) / net)
         return max(stamina_wait, energy_wait)
 
     def wait_attack_ready(self):
