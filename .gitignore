@@ -7,6 +7,7 @@ browser_profile/
 captured_traffic*.json
 *.log
 .wp_cache.json
+.kio_balls_cache.json
 
 # Archivi e ambienti virtuali
 *.zip

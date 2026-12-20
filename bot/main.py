@@ -21,6 +21,8 @@ from .auth import Auth
 from .client import ApiError, Client
 
 _WP_CACHE_FILE = Path(__file__).resolve().parent.parent / ".wp_cache.json"
+_KIO_BALLS_CACHE_FILE = Path(__file__).resolve().parent.parent / ".kio_balls_cache.json"
+KIO_LOOT_THRESHOLD_RATIO = float(os.getenv("KIO_LOOT_THRESHOLD_RATIO", "0.5"))
 
 load_dotenv()
 TARGET_COLORS = {"yellow", "white"}
@@ -122,6 +124,24 @@ def _load_wp_disk_cache(key_list):
 def _save_wp_disk_cache(key_list, selected):
     try:
         _WP_CACHE_FILE.write_text(json.dumps({"key": key_list, "selected": list(selected)}))
+    except Exception:
+        pass
+
+
+def _load_kio_balls_cache():
+    try:
+        if _KIO_BALLS_CACHE_FILE.exists():
+            data = json.loads(_KIO_BALLS_CACHE_FILE.read_text())
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def _save_kio_balls_cache(tracker):
+    try:
+        _KIO_BALLS_CACHE_FILE.write_text(json.dumps(tracker))
     except Exception:
         pass
 
@@ -957,6 +977,204 @@ def pick_kio_camp_waypoint(game, kio_ids=None, saved_wps=None):
     return None
 
 
+def _kio_gray_income_rate(game):
+    """Stima palle grigie/sec generate dai pianeti grigi/capitale posseduti da Kio."""
+    own = game.ownership()
+    kio_ids = [nid for nid, o in own.items() if o == KIO_OWNER_ID]
+    if not kio_ids:
+        return 0.0
+    eff = 1.0 if len(kio_ids) <= 20 else (20.0 / len(kio_ids)) ** 0.5
+    rate = 0.0
+    for nid in kio_ids:
+        p = game.planet(nid)
+        if p.get("ball_color") == "gray" or p.get("is_capital"):
+            base = p.get("production_rate") or ((p.get("level") or 0) + 1)
+            rate += float(base) * eff
+    return rate
+
+
+def update_kio_ball_counter(game, now=None):
+    """Aggiorna il contatore interno delle palle grigie accumulate da Kio a 1 HP."""
+    now = time.time() if now is None else float(now)
+    tracker = game.kio_ball_tracker
+    use_disk = isinstance(getattr(game, "c", None), Client)
+    if not tracker and use_disk:
+        tracker.update(_load_kio_balls_cache())
+    rate = _kio_gray_income_rate(game)
+    saved_snap = getattr(game, "_kio_disk_balls_snap", None)
+    if saved_snap is None:
+        saved_snap = {}
+        game._kio_disk_balls_snap = saved_snap
+    should_flush = False
+    for sh in game.kio_ships():
+        sid = sh.get("id")
+        if not sid:
+            continue
+        key = str(sid)
+        hp = sh.get("hp")
+        hull = sh.get("hull") or 6000
+        repair_cost = max(1, hull - 1)
+        entry = tracker.get(key)
+        if entry is None:
+            if hp is not None and hp > 1:
+                balls = 0.0
+            else:
+                dep = sh.get("departure_epoch_seconds") or 0
+                elapsed = (now - dep) if (dep > 0 and now >= dep) else 0.0
+                if dep > 0 and elapsed < 14400:
+                    balls = min(repair_cost * 0.65, max(0.0, elapsed - 60.0) * rate)
+                elif rate > 0:
+                    balls = repair_cost * 0.51
+                else:
+                    balls = 0.0
+            tracker[key] = {"balls": float(balls), "last_ts": now, "last_hp": int(hp or 0)}
+            should_flush = True
+            saved_snap[key] = float(balls)
+            continue
+
+        prev_hp = entry.get("last_hp", 0)
+        dt = max(0.0, now - float(entry.get("last_ts", now)))
+        balls = float(entry.get("balls", 0.0))
+        if hp is not None and hp > 1:
+            balls = max(0.0, balls - repair_cost) if prev_hp <= 1 else 0.0
+        else:
+            balls = 0.0 if prev_hp > 1 else min(float(repair_cost * 2), balls + dt * rate)
+        entry["balls"] = balls
+        entry["last_ts"] = now
+        if hp is not None:
+            hp_int = int(hp)
+            if hp_int != prev_hp:
+                should_flush = True
+            entry["last_hp"] = hp_int
+        if abs(balls - saved_snap.get(key, -9999.0)) >= 30.0:
+            should_flush = True
+            saved_snap[key] = balls
+    if should_flush and use_disk:
+        _save_kio_balls_cache(tracker)
+    return tracker
+
+
+def _pick_kio_loot_plan(game, ship, here, saved_wps, sancts, *, threshold_ratio=None,
+                        max_direct_s=240.0, max_wp_s=260.0):
+    """Restituisce (ship_kio, node, est_balls, repair_cost) se Kio è a 1 HP sopra la soglia ed è raggiungibile."""
+    ratio = KIO_LOOT_THRESHOLD_RATIO if threshold_ratio is None else threshold_ratio
+    tracker = update_kio_ball_counter(game)
+    candidates = []
+    for sh in game.kio_ships():
+        hp = sh.get("hp")
+        if hp is None or hp > 1 or sh.get("next_hop_node_id") is not None:
+            continue
+        node = sh.get("current_node_id")
+        if node is None or node in sancts:
+            continue
+        hull = sh.get("hull") or 6000
+        repair_cost = max(1, hull - 1)
+        est_balls = float((tracker.get(str(sh.get("id"))) or {}).get("balls", 0.0))
+        if est_balls <= repair_cost * ratio:
+            continue
+        if not can_reach_kio_fast(
+            game, ship, here, node, saved_wps, max_direct_s=max_direct_s, max_wp_s=max_wp_s
+        ):
+            continue
+        my_eta, _ = my_best_eta(game, ship, here, node, saved_wps)
+        candidates.append((my_eta, sh, node, est_balls, repair_cost))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    _, sh, node, est_balls, repair_cost = candidates[0]
+    return (sh, node, est_balls, repair_cost)
+
+
+def has_kio_loot_raid(game, ship, here, saved_wps, sancts, *, threshold_ratio=None,
+                      max_direct_s=240.0, max_wp_s=260.0):
+    """True se conviene andare a svuotare la stiva di Kio a 1 HP durante il cooldown."""
+    return _pick_kio_loot_plan(
+        game, ship, here, saved_wps, sancts,
+        threshold_ratio=threshold_ratio, max_direct_s=max_direct_s, max_wp_s=max_wp_s,
+    ) is not None
+
+
+def raid_kio_loot(game, saved_wps, *, desired_wps=None, protected_wps=(), threshold_ratio=None):
+    """Durante il cooldown stamina raggiunge Kio a 1 HP con >50% palle e le svuota tutta la stiva gratis."""
+    ratio = KIO_LOOT_THRESHOLD_RATIO if threshold_ratio is None else threshold_ratio
+    sancts = game.sanctuaries()
+    s_now = game.ship()
+    here = s_now["current_node_id"]
+    plan = _pick_kio_loot_plan(game, s_now, here, saved_wps, sancts, threshold_ratio=ratio)
+    if not plan:
+        return False
+    target_sh, node, est_balls, repair_cost = plan
+    sid = target_sh["id"]
+    log.info("Razzia Kio (--camp-kio): stima %.0f/%d palle (>%.0f%%) su nodo %s — vado a svuotarle la stiva!",
+             est_balls, repair_cost, ratio * 100.0, node)
+    if not go(game, node, saved_wps, desired_wps=desired_wps, reoptimize=False,
+              track_ship_id=None, protected_wps=protected_wps):
+        return False
+
+    mfnbs = [
+        sh for sh in game.detected_ships(node)
+        if sh.get("id") == sid or "mfnb" in (sh.get("name") or "").lower() or sh.get("owner_id") == KIO_OWNER_ID
+    ]
+    if not mfnbs:
+        log.info("Razzia Kio: %s non rilevata su nodo %s", target_sh.get("name") or sid, node)
+        entry = game.kio_ball_tracker.setdefault(str(sid), {"balls": 0.0, "last_ts": time.time(), "last_hp": 1})
+        entry["balls"] = 0.0
+        entry["last_ts"] = time.time()
+        if isinstance(getattr(game, "c", None), Client):
+            _save_kio_balls_cache(game.kio_ball_tracker)
+        return False
+
+    target = mfnbs[0]
+    if (target.get("hp") or 0) > 1:
+        # Rispetta 'non scattare quando va a 6000 HP': ha già speso le palle per ripararsi
+        log.info("Razzia Kio: %s già riparata (hp=%s) su %s — azzero contatore senza duello",
+                 target.get("name") or target["id"], target.get("hp"), node)
+        entry = game.kio_ball_tracker.setdefault(str(target["id"]), {"balls": 0.0, "last_ts": time.time(), "last_hp": int(target["hp"])})
+        entry["balls"] = 0.0
+        entry["last_ts"] = time.time()
+        entry["last_hp"] = int(target["hp"])
+        if isinstance(getattr(game, "c", None), Client):
+            _save_kio_balls_cache(game.kio_ball_tracker)
+        return False
+
+    game.ensure_loot_space(min_free=max(4000, min(int(est_balls) + 500, 12000)))
+    total_looted = 0
+    last_loot = 0
+    drained = False
+    for _ in range(30):
+        try:
+            res = game.attack_ship(target["id"])
+        except ApiError as e:
+            log.warning("Razzia Kio interrotta (%s)", e.message)
+            break
+        if not res.get("attacker_wins"):
+            break
+        loot_qty = sum(x.get("quantity", 0) for x in (res.get("loot") or []))
+        total_looted += loot_qty
+        last_loot = loot_qty
+        if loot_qty == 0:
+            drained = True
+            break
+
+    s_after = game.ship()
+    if s_after["hp"] < s_after["hull"]:
+        game.repair()
+
+    rem_est = 0.0 if drained else float(last_loot * 3)
+    tid_key = str(target["id"])
+    entry = game.kio_ball_tracker.setdefault(tid_key, {"balls": 0.0, "last_ts": time.time(), "last_hp": 1})
+    entry["balls"] = rem_est
+    entry["last_ts"] = time.time()
+    entry["last_hp"] = 1
+    if hasattr(game, "_kio_disk_balls_snap"):
+        game._kio_disk_balls_snap[tid_key] = rem_est
+    if isinstance(getattr(game, "c", None), Client):
+        _save_kio_balls_cache(game.kio_ball_tracker)
+    log.info("Razzia Kio completata su %s: rubate %d palle totali (stima residua ~%.0f)!",
+             node, total_looted, rem_est)
+    return True
+
+
 def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioritize_djjeck=False, camp_kio=False):
     game.sync_galaxy_version()
     s = game.ship()
@@ -1038,27 +1256,20 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
         if os.getenv("KEEP_KIO_LV0_TRAP", "1").lower() not in ("0", "false", "no")
         else set()
     )
+    kio_loot_ratio = max(0.05, min(0.95, float(os.getenv("KIO_LOOT_THRESHOLD_RATIO", str(KIO_LOOT_THRESHOLD_RATIO)))))
     if camp_kio:
-        if has_fast_kio_intercept(
-            game, s, here, saved_wps, my_nodes, sancts,
-            allow_any_target=True, allow_ambush=False,
-            max_direct_s=180.0, max_wp_s=210.0, trap_nodes=kio_all_lv0,
-            max_after_kio_s=120.0,
-        ):
-            log.info("Presidio Kio (--camp-kio): MFNB #134 attiva, intercetto gratis per resettarla!")
-            intercept_kio(
-                game, saved_wps, enabled=enabled,
-                allow_any_target=True, allow_ambush=False,
-                max_direct_s=180.0, max_wp_s=210.0, trap_nodes=kio_all_lv0,
-                max_after_kio_s=120.0,
-                desired_wps=protected_wps or None, protected_wps=protected_wps,
-            )
-            return
+        update_kio_ball_counter(game)
+        game.stamina_wait_hook = lambda: has_kio_loot_raid(
+            game, game.ship(), game.ship()["current_node_id"], saved_wps, sancts,
+            threshold_ratio=kio_loot_ratio,
+        )
         if kio_camp_wp is not None and kio_camp_wp not in saved_wps:
             log.info("Presidio Kio (--camp-kio): raggiungo e salvo waypoint dedicato %s", kio_camp_wp)
             go(game, kio_camp_wp, nav_wps, desired_wps=protected_wps,
                reoptimize=reoptimize_wps, protected_wps=protected_wps)
             return
+    else:
+        game.stamina_wait_hook = None
     for cand in raw_targets:
         if cand in game.skip or time.time() < game.skip_until.get(cand, 0):
             continue
@@ -1171,28 +1382,38 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
     stamina_wait = game.attack_wait_secs(s)
 
     # Intercettazione opportunistica gratis di Kio con cariche pronte solo se rapidissima e su nostri pianeti
+    kio_intercept_wps = nav_wps if camp_kio else saved_wps
+    kio_trap_set = set() if camp_kio else kio_all_lv0
     if tour_nodes and stamina_wait <= 60 and "kio" in enabled and not game.djjeck_purge:
-        if has_fast_kio_intercept(game, s, here, saved_wps, my_nodes, sancts,
+        if has_fast_kio_intercept(game, s, here, kio_intercept_wps, my_nodes, sancts,
                                   allow_any_target=False, max_direct_s=90.0, max_wp_s=75.0,
-                                  trap_nodes=kio_all_lv0):
-            intercept_kio(game, saved_wps, enabled=enabled, allow_any_target=False,
-                          max_direct_s=90.0, max_wp_s=75.0, trap_nodes=kio_all_lv0,
+                                  trap_nodes=kio_trap_set):
+            intercept_kio(game, kio_intercept_wps, enabled=enabled, allow_any_target=False,
+                          max_direct_s=90.0, max_wp_s=75.0, trap_nodes=kio_trap_set,
                           desired_wps=protected_wps or None, protected_wps=protected_wps)
             return
 
     if tour_nodes and stamina_wait > 60:
+        if camp_kio and has_kio_loot_raid(
+            game, s, here, saved_wps, sancts, threshold_ratio=kio_loot_ratio
+        ):
+            raid_kio_loot(
+                game, saved_wps, desired_wps=protected_wps or None,
+                protected_wps=protected_wps, threshold_ratio=kio_loot_ratio,
+            )
+            return
         if reoptimize_wps and needed_wps:
             tour_wp, _, _ = plan_tour(game, here, needed_wps, saved_wps=nav_wps, ship=s)
             wp_next = tour_wp[0]
             log.info("Stamina in ricarica (~%.0fs): sfrutto l'attesa per impostare waypoint %s", stamina_wait, wp_next)
             go(game, wp_next, nav_wps, desired_wps, reoptimize=reoptimize_wps, protected_wps=protected_wps)
             return
-        if "kio" in enabled and has_fast_kio_intercept(
+        if "kio" in enabled and not camp_kio and has_fast_kio_intercept(
             game, s, here, saved_wps, my_nodes, sancts,
-            allow_any_target=True, allow_ambush=not camp_kio, max_direct_s=200.0, max_wp_s=150.0, trap_nodes=kio_all_lv0,
+            allow_any_target=True, max_direct_s=200.0, max_wp_s=150.0, trap_nodes=kio_all_lv0,
         ):
             log.info("Stamina in ricarica (~%.0fs): intercetto gratis MFNB #134 facilmente raggiungibile!", stamina_wait)
-            intercept_kio(game, saved_wps, enabled=enabled, allow_any_target=True, allow_ambush=not camp_kio,
+            intercept_kio(game, saved_wps, enabled=enabled, allow_any_target=True,
                           max_direct_s=200.0, max_wp_s=150.0, trap_nodes=kio_all_lv0,
                           desired_wps=protected_wps or None, protected_wps=protected_wps)
             return
@@ -1219,11 +1440,19 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
                 game.load_gray(src)
                 return
 
-    if not tour_nodes and "kio" in enabled and has_fast_kio_intercept(
-        game, s, here, saved_wps, my_nodes, sancts,
-        allow_any_target=True, allow_ambush=not camp_kio, max_direct_s=200.0, max_wp_s=150.0, trap_nodes=kio_all_lv0,
+    if not tour_nodes and camp_kio and stamina_wait > 60 and has_kio_loot_raid(
+        game, s, here, saved_wps, sancts, threshold_ratio=kio_loot_ratio
     ):
-        intercept_kio(game, saved_wps, enabled=enabled, allow_any_target=True, allow_ambush=not camp_kio,
+        raid_kio_loot(
+            game, saved_wps, desired_wps=protected_wps or None,
+            protected_wps=protected_wps, threshold_ratio=kio_loot_ratio,
+        )
+        return
+    if not tour_nodes and "kio" in enabled and not camp_kio and has_fast_kio_intercept(
+        game, s, here, saved_wps, my_nodes, sancts,
+        allow_any_target=True, max_direct_s=200.0, max_wp_s=150.0, trap_nodes=kio_all_lv0,
+    ):
+        intercept_kio(game, saved_wps, enabled=enabled, allow_any_target=True,
                       max_direct_s=200.0, max_wp_s=150.0, trap_nodes=kio_all_lv0,
                       desired_wps=protected_wps or None, protected_wps=protected_wps)
         return
@@ -1407,7 +1636,7 @@ def main():
     parser.add_argument("--prioritize-djjeck", action="store_true",
                         help="Dà priorità assoluta a conquistare tutti i pianeti di djjeck (red) prima di ogni altro target")
     parser.add_argument("--camp-kio", action="store_true",
-                        help="Dedica 1 waypoint fisso su Kio per resettarla a casa base appena esce dalla riparazione")
+                        help="Dedica 1 waypoint su Kio e, nei cooldown stamina, le svuota la stiva quando supera il 50% delle palle di riparazione")
     args = parser.parse_args()
     if args.targets is None:
         args.targets = args.targets_pos or parse_targets(os.getenv("BOT_TARGETS", "yellow,kio"))

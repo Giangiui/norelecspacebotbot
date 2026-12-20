@@ -42,6 +42,8 @@ class Game:
         self.known_my_planets = set()
         self.kio_ignored_target = {}
         self.known_kio_ship_ids = {33}
+        self.kio_ball_tracker = {}
+        self.stamina_wait_hook = None
         self.djjeck_purge = False
         self.djjeck_cleanup = False
         self.allied_owners = set()
@@ -345,16 +347,18 @@ class Game:
         return max(stamina_wait, energy_wait)
 
     def wait_attack_ready(self):
-        """Attende finché la nave non ha almeno 1 carica stamina e energia sufficiente."""
+        """Attende finché la nave non ha almeno 1 carica stamina e energia sufficiente; False se interrotta da hook."""
         logged = False
         while True:
             w = self.attack_wait_secs()
             if w <= 0:
-                return
+                return True
+            if self.stamina_wait_hook and w > 60 and self.stamina_wait_hook():
+                return False
             if not logged:
                 log.info("Attendo ricarica stamina/batteria per attacco (~%.0fs)...", w)
                 logged = True
-            time.sleep(min(w + 0.5, 60.0))
+            time.sleep(min(w + 0.5, 20.0 if self.stamina_wait_hook else 60.0))
 
     def clear_kio_mfnb(self, pid, max_rounds=8):
         """Solo per pianeti Kio: abbatte eventuali navi 'MFNB' (con hp > 1) gratuitamente senza attendere stamina."""
@@ -444,7 +448,9 @@ class Game:
                 if not self._fight_blocking_ship(pre_def[0], pid):
                     return None
                 continue
-            self.wait_attack_ready()
+            if not self.wait_attack_ready():
+                log.info("Attesa stamina su %s interrotta per priorità esterna", pid)
+                return None
             try:
                 r = self.c.post(f"/api/planets/{pid}/conquer", {"ship_id": self.ship_id})
                 log.info("Conquista %s: %s (danni %s, round %s)", pid, r.get("message"),
@@ -472,7 +478,9 @@ class Game:
                     w = self.attack_wait_secs()
                     log.info("Attacco/conquista in ricarica (%s): attendo %.0fs", e.message, max(20.0, w))
                     if w > 0:
-                        self.wait_attack_ready()
+                        if not self.wait_attack_ready():
+                            log.info("Attesa stamina su %s interrotta per priorità esterna", pid)
+                            return None
                     else:
                         time.sleep(20)
                     continue
@@ -523,6 +531,34 @@ class Game:
                 log.info("Distrutte %s %s dalla stiva", qty, it.get("name", t))
                 removed += qty
         return removed
+
+    def ensure_loot_space(self, min_free=4000, min_gray_keep=60000):
+        """Libera almeno `min_free` slot stiva per loot (prima palle non grigie, poi eventuale surplus grigio)."""
+        hold = self.ship().get("hold") or 0
+        try:
+            items = self.c.get(f"/api/ships/{self.ship_id}/inventory")["items"]
+        except ApiError:
+            return hold
+        used = sum(i.get("quantity", 0) for i in items)
+        free = max(0, hold - used)
+        if free >= min_free:
+            return free
+        removed = self.discard_non_gray_balls()
+        free += removed
+        if free >= min_free:
+            return free
+        gray_it = next((i for i in items if i.get("type") == GRAY_TYPE and (i.get("quantity") or 0) > min_gray_keep), None)
+        if gray_it and gray_it.get("id") is not None:
+            drop_qty = min(gray_it["quantity"] - min_gray_keep, min_free - free)
+            if drop_qty > 0:
+                try:
+                    self.c.post(f"/api/ships/{self.ship_id}/destroy-item",
+                                {"instance_id": gray_it["id"], "quantity": drop_qty})
+                    log.info("Libero %s spazio stiva (%s -> %s) per svuotare Kio", drop_qty, free, free + drop_qty)
+                    free += drop_qty
+                except ApiError:
+                    pass
+        return free
 
     def load_gray(self, pid):
         """Carica al massimo le grey ball dal pianeta (proprio) alla nave."""
