@@ -162,7 +162,14 @@ class Game:
         return self._planets[pid]
 
     def planet_inventory_gray(self, pid):
-        items = self.c.get(f"/api/planets/{pid}/inventory")["items"]
+        """Grey ball nel deposito di un mio pianeta; 0 se nel frattempo non è più mio (403)."""
+        try:
+            items = self.c.get(f"/api/planets/{pid}/inventory")["items"]
+        except ApiError as e:
+            if e.status != 403:
+                raise
+            log.info("Pianeta %s non più mio (%s): nessuna grey ball disponibile", pid, e.message)
+            return 0
         return sum(i["quantity"] for i in items if i["type"] == GRAY_TYPE)
 
     # ---------- azioni ----------
