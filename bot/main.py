@@ -1379,6 +1379,7 @@ def _help_kio_step(game, s, here, by_color, own_map, sancts, occupied_by, unatta
     own_high = [
         nid for nid, mp in my_map.items()
         if nid not in sancts
+        and not mp.get("is_capital")
         and time.time() >= game.skip_until.get(nid, 0)
         and (mp.get("level") or 0) > 0
     ]
@@ -1665,6 +1666,12 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
             tour_candidates = non_white_cands[:15]
             log.info("Help Kio (--help-kio): conquisto prima i %d bersagli non-bianchi più vicini a Kio (%s) per attirarla sui miei pianeti",
                      len(tour_candidates), kio_ref_hk)
+        elif kio_ref_hk is not None and not non_white_cands and len(tour_candidates) > 1:
+            kio_pc_hk = path_costs(game, kio_ref_hk)
+            tour_candidates.sort(key=lambda nid: (kio_pc_hk.get(nid, (1e18, 0))[0], nid))
+            tour_candidates = [tour_candidates[0]]
+            log.info("Help Kio (--help-kio): rivendico il pianeta bianco più vicino a Kio (%s -> %s) così lo conquista subito!",
+                     kio_ref_hk, tour_candidates[0])
 
     if not priority_mode and reoptimize_wps and needed_wps:
         here_pc = path_costs(game, here)
@@ -1681,6 +1688,7 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
 
     tour_nodes = list(dict.fromkeys(tour_candidates))
     stamina_wait = game.attack_wait_secs(s)
+    white_only = bool(tour_nodes) and all(nid in by_color["white"] for nid in tour_nodes)
 
     # Intercettazione opportunistica gratis di Kio con cariche pronte solo se rapidissima e su nostri pianeti
     kio_intercept_wps = nav_wps if camp_kio else saved_wps
@@ -1694,7 +1702,7 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
                           desired_wps=protected_wps or None, protected_wps=protected_wps)
             return
 
-    if tour_nodes and stamina_wait > 60:
+    if tour_nodes and not white_only and stamina_wait > 60:
         if camp_kio and has_kio_loot_raid(
             game, s, here, saved_wps, sancts, threshold_ratio=kio_loot_ratio
         ):
