@@ -1342,15 +1342,17 @@ def hunt_kio_6000(game, saved_wps, nav_wps, sources, *, desired_wps=None, protec
 
 
 def _help_kio_step(game, s, here, by_color, own_map, sancts, occupied_by, unattackable,
-                   saved_wps, desired_wps, reoptimize_wps, protected_wps, allow_park=True):
-    """Aiuta Kio a espandersi: potenzia i suoi grigi (no capitale) a lv 5, abbassa propri e nemici vicini a lv 0 e parcheggia nei santuari."""
+                   saved_wps, desired_wps, reoptimize_wps, protected_wps, allow_park=True, enabled=()):
+    """Aiuta Kio a espandersi e ad attirarla sui nostri pianeti: potenzia i suoi grigi a lv 5, abbassa prima i nostri pianeti vicino a Kio a lv 0 e parcheggia nei santuari."""
     energy = s.get("energy", 0)
+    enabled_set = set(enabled or ())
     kio_nodes = [
         sh.get("next_hop_node_id") or sh.get("current_node_id")
         for sh in game.kio_ships()
         if sh.get("next_hop_node_id") or sh.get("current_node_id")
     ]
     kio_ref = kio_nodes[0] if kio_nodes else (by_color["kio"][0] if by_color["kio"] else None)
+    kio_pc = path_costs(game, kio_ref) if kio_ref is not None else None
 
     kio_boost = []
     if len(by_color["kio"]) >= 2:
@@ -1380,28 +1382,41 @@ def _help_kio_step(game, s, here, by_color, own_map, sancts, occupied_by, unatta
         and time.time() >= game.skip_until.get(nid, 0)
         and (mp.get("level") or 0) > 0
     ]
-    enemy_cand = [
-        nid for nid, owner in own_map.items()
-        if owner is not None
-        and owner != game.player_id
-        and owner != KIO_OWNER_ID
-        and owner not in unattackable
-        and nid not in sancts
-        and nid not in occupied_by
-        and time.time() >= game.skip_until.get(nid, 0)
-        and not game.planet(nid).get("is_capital")
-        and (game.planet(nid).get("level") or 0) > 0
-    ]
-    if kio_ref is not None and len(enemy_cand) > 25:
-        kio_pc = path_costs(game, kio_ref)
-        enemy_cand.sort(key=lambda nid: (kio_pc.get(nid, (1e18, 0))[0], nid))
-    enemy_high = enemy_cand[:25]
-    weaken_targets = list(dict.fromkeys(own_high + enemy_high))
+    if kio_pc is not None and len(own_high) > 30:
+        own_high.sort(key=lambda nid: (kio_pc.get(nid, (1e18, 0))[0], nid))
+    own_ring = own_high[:30]
 
+    enemy_high = []
+    if not own_ring:
+        enemy_cand = []
+        for nid, owner in own_map.items():
+            if (
+                owner is None
+                or owner == game.player_id
+                or owner == KIO_OWNER_ID
+                or owner in unattackable
+                or nid in sancts
+                or nid in occupied_by
+                or time.time() < game.skip_until.get(nid, 0)
+            ):
+                continue
+            ci = owner_color_index(game, owner)
+            ecolor = "red" if ci == RED_INDEX else ("yellow" if ci == YELLOW_INDEX else "")
+            if ecolor and ecolor in enabled_set:
+                continue
+            pl = game.planet(nid)
+            if pl.get("is_capital") or (pl.get("level") or 0) <= 0:
+                continue
+            enemy_cand.append(nid)
+        if kio_pc is not None and len(enemy_cand) > 25:
+            enemy_cand.sort(key=lambda nid: (kio_pc.get(nid, (1e18, 0))[0], nid))
+        enemy_high = enemy_cand[:25]
+
+    weaken_targets = own_ring or enemy_high
     if weaken_targets and energy >= 20:
         tour_w, _, _ = plan_tour(game, here, weaken_targets, saved_wps=saved_wps, ship=s)
         tgt = tour_w[0]
-        log.info("Help Kio (--help-kio): porto pianeta %s a livello 0 per indebolirlo (propri=%d, nemici_vicini=%d)",
+        log.info("Help Kio (--help-kio): porto pianeta %s a livello 0 (propri_tot=%d, nemici=%d)",
                  tgt, len(own_high), len(enemy_high))
         if go(game, tgt, saved_wps, desired_wps, reoptimize=reoptimize_wps, protected_wps=protected_wps):
             if not game.downgrade_planet(tgt, target_level=0):
@@ -1418,7 +1433,7 @@ def _help_kio_step(game, s, here, by_color, own_map, sancts, occupied_by, unatta
 
 
 def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioritize_djjeck=False,
-          camp_kio=False, downgrade_planets=False, help_kio=False):
+          camp_kio=False, downgrade_planets=False, help_kio=False, max_claim_planets=0):
     game.sync_galaxy_version()
     s = game.ship()
     here = s['current_node_id']
@@ -1432,10 +1447,18 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
         camp_kio = False
     if prioritize_djjeck:
         enabled.add("red")
-    if "white" in enabled and (time.time() < game.skip_whites_until or claim_cost > s['hold']):
+    if "white" in enabled and (
+        time.time() < game.skip_whites_until
+        or claim_cost > s['hold']
+        or (max_claim_planets > 0 and game.owned_count > max_claim_planets)
+    ):
         if by_color["white"]:
-            log.info('Escludo %d pianeti bianchi (costo claim ~%d > stiva %d o in pausa)',
-                     len(by_color["white"]), claim_cost, s['hold'])
+            if max_claim_planets > 0 and game.owned_count > max_claim_planets:
+                log.info('Escludo %d pianeti bianchi (pianeti posseduti %d > soglia max %d)',
+                         len(by_color["white"]), game.owned_count, max_claim_planets)
+            else:
+                log.info('Escludo %d pianeti bianchi (costo claim ~%d > stiva %d o in pausa)',
+                         len(by_color["white"]), claim_cost, s['hold'])
         enabled.discard("white")
 
     raw_targets = [nid for c in ALL_COLORS if c in enabled for nid in by_color[c]]
@@ -1581,7 +1604,7 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
                 if sh.get("next_hop_node_id") or sh.get("current_node_id")
             ]
             far_reds = red_targets
-            if kio_nodes:
+            if kio_nodes and not help_kio:
                 kio_pc = path_costs(game, kio_nodes[0])
                 kio_aim = {sh.get("next_hop_node_id") for sh in kio_ships_now if sh.get("next_hop_node_id")}
                 cand_far = [
@@ -1626,6 +1649,22 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
                     log.info("Cuscinetto Kio (%s): lascio %d pianeti vicini a Kio come esca e parto dai più lontani",
                              kio_nodes[0], len(valid_targets) - len(far_targets))
                 tour_candidates = far_targets
+
+    if help_kio and tour_candidates:
+        kio_nodes_hk = [
+            sh.get("next_hop_node_id") or sh.get("current_node_id")
+            for sh in game.kio_ships()
+            if sh.get("next_hop_node_id") or sh.get("current_node_id")
+        ]
+        kio_ref_hk = kio_nodes_hk[0] if kio_nodes_hk else (by_color["kio"][0] if by_color["kio"] else None)
+        white_set = set(by_color["white"])
+        non_white_cands = [nid for nid in tour_candidates if nid not in white_set]
+        if kio_ref_hk is not None and len(non_white_cands) > 15:
+            kio_pc_hk = path_costs(game, kio_ref_hk)
+            non_white_cands.sort(key=lambda nid: (kio_pc_hk.get(nid, (1e18, 0))[0], nid))
+            tour_candidates = non_white_cands[:15]
+            log.info("Help Kio (--help-kio): conquisto prima i %d bersagli non-bianchi più vicini a Kio (%s) per attirarla sui miei pianeti",
+                     len(tour_candidates), kio_ref_hk)
 
     if not priority_mode and reoptimize_wps and needed_wps:
         here_pc = path_costs(game, here)
@@ -1681,7 +1720,7 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
             return
         if help_kio and _help_kio_step(
             game, s, here, by_color, own_map, sancts, occupied_by, unattackable,
-            nav_wps, desired_wps, reoptimize_wps, protected_wps, allow_park=False,
+            nav_wps, desired_wps, reoptimize_wps, protected_wps, allow_park=False, enabled=enabled,
         ):
             return
         if downgrade_planets and not help_kio:
@@ -1747,7 +1786,7 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
         if help_kio:
             if _help_kio_step(
                 game, s, here, by_color, own_map, sancts, occupied_by, unattackable,
-                nav_wps, desired_wps, reoptimize_wps, protected_wps, allow_park=True,
+                nav_wps, desired_wps, reoptimize_wps, protected_wps, allow_park=True, enabled=enabled,
             ):
                 return
             log.info('Help Kio (--help-kio): nessun altro pianeta da preparare, attendo 60s')
@@ -1954,9 +1993,12 @@ def main():
                         help="Fa il giro di tutti i pianeti posseduti (più eventuali target -t) e li porta al livello minimo possibile (0)")
     parser.add_argument("--help-kio", action="store_true",
                         help="Aiuta Kio a conquistare più pianeti possibili: abbassa propri e nemici a lv 0, potenzia i suoi grigi a lv 5, non lo attacca e parcheggia nei santuari in attesa")
+    parser.add_argument("--max-claim-planets", type=int, default=None,
+                        help="Conquista i pianeti bianchi (white) solo quando possiedi al massimo N pianeti (default: automatico in base alla stiva, ~37 con 120k)")
     args = parser.parse_args()
     downgrade_planets = args.downgrade_planets or os.getenv("DOWNGRADE_PLANETS", "").lower() in ("1", "true", "yes")
     help_kio = args.help_kio or os.getenv("HELP_KIO", "").lower() in ("1", "true", "yes")
+    max_claim_planets = args.max_claim_planets if args.max_claim_planets is not None else int(os.getenv("MAX_CLAIM_PLANETS", "0") or 0)
     if args.targets is None:
         if args.targets_pos:
             args.targets = args.targets_pos
@@ -1976,9 +2018,9 @@ def main():
     signal.signal(signal.SIGTERM, _sig)
     client = Client(os.getenv("GAME_URL", "https://norelecbot.norelec.it/"), Auth(args.username, args.password))
     game = Game(client)
-    log.info("Loggato come %s (id %s), nave %s | target selezionati: %s | reoptimize_wp=%s | prioritize_djjeck=%s | camp_kio=%s | downgrade_planets=%s | help_kio=%s",
+    log.info("Loggato come %s (id %s), nave %s | target selezionati: %s | reoptimize_wp=%s | prioritize_djjeck=%s | camp_kio=%s | downgrade_planets=%s | help_kio=%s | max_claim=%s",
              game.me["username"], game.player_id, game.ship_id, ",".join(args.targets) or "nessuno",
-             reopt, prio_djjeck, camp_kio, downgrade_planets, help_kio)
+             reopt, prio_djjeck, camp_kio, downgrade_planets, help_kio, max_claim_planets or "auto")
     if args.setup_waypoints:
         saved = {w["node_id"] for w in game.waypoints()}
         kio_ids = [nid for nid, o in game.ownership().items() if o == KIO_OWNER_ID] if camp_kio else []
@@ -2002,7 +2044,8 @@ def main():
     while not stop:
         try:
             cycle(game, args.targets, reoptimize_wps=reopt, prioritize_djjeck=prio_djjeck,
-                  camp_kio=camp_kio, downgrade_planets=downgrade_planets, help_kio=help_kio)
+                  camp_kio=camp_kio, downgrade_planets=downgrade_planets, help_kio=help_kio,
+                  max_claim_planets=max_claim_planets)
         except ApiError as e:
             log.error("Errore API: %s — pausa 30s", e)
             time.sleep(30)

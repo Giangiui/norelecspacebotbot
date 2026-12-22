@@ -42,7 +42,8 @@ Tutte le impostazioni configurabili tramite `.env` (i flag da riga di comando ha
 | `KIO_LOOT_THRESHOLD_RATIO` | `0.75` | Frazione della soglia di riparazione (`hull - 1`) oltre la quale `--camp-kio` saccheggia Kio a `1 HP` durante il cooldown stamina (`0.75` = ~`4.500` palle). |
 | `KIO_LOOT_MAX_HITS` | `3` | Numero massimo di colpi per ogni razzia su Kio a `1 HP` (`3` colpi riducono di ~`58%` il carico limitando a `3` le notifiche di sconfitta nel gruppo). |
 | `DOWNGRADE_PLANETS` | `false` | Se `1`, `true` o `yes`, attiva la modalità downgrade di tutti i propri pianeti (ed eventuali target `-t`) a livello `0` (equivalente a `--downgrade-planets`). |
-| `HELP_KIO` | `false` | Se `1`, `true` o `yes`, attiva il supporto a Kio: potenzia i suoi grigi (no capitale) a livello `5`, abbassa propri e nemici vicini a livello `0` e parcheggia nei santuari (equivalente a `--help-kio`). |
+| `HELP_KIO` | `false` | Se `1`, `true` o `yes`, attiva il supporto a Kio: potenzia i suoi grigi (no capitale) a livello `5`, abbassa propri e nemici vicini a livello `0`, dà priorità all'anello vicino a Kio e parcheggia nei santuari (equivalente a `--help-kio`). |
+| `MAX_CLAIM_PLANETS` | `0` | Se `> 0`, abilita la conquista dei pianeti `white` solo quando possiedi al massimo `N` pianeti (`0` = soglia automatica basata su `claim_cost <= stiva`, ~`37` pianeti con stiva `120k`). |
 | `MAX_WAYPOINTS` | `16` | Numero massimo di waypoint custom calcolati oltre al waypoint di default (capitale). |
 | `WAYPOINT_SYMBOL` | `★` | Prefisso applicato ai nomi dei pianeti impostati come waypoint (usato anche da `rename_planets.py`). |
 | `AMMO_MIN_RATIO` | `0.5` | Soglia minima di riempimento stiva (`0.5` = 50% di `hold`) sotto cui la simulazione inserisce un checkpoint di ricarica grey ball (salvo target `gray` auto-sufficienti). |
@@ -129,7 +130,8 @@ Apre Chromium con profilo persistente `./browser_profile`, tenta il login automa
 | `--prioritize-djjeck` | Flag booleano | `PRIORITIZE_DJJECK` / `False` | Aggiunge automaticamente `red` ai target attivi e dà precedenza assoluta a **tutti** i pianeti rossi finché ce ne sono di conquistabili; sospende inoltre il controllo di intercettazione anticipata di Kio a stamina pronta. |
 | `--camp-kio` | Flag booleano | `CAMP_KIO` / `False` | Dedica 1 waypoint sentinella fisso su Kio (mai sostituito da `--reoptimize-waypoints` e mai usato per salti verso altri target). Se Kio è viva (`hp > 1`, es. `6000 HP`), le dà priorità assoluta ricaricando palle grigie e riattaccandola dopo eventuali sconfitte finché non torna a `1 HP`; mentre è a `1 HP`, il contatore interno traccia l'accumulo e **nei 20 minuti di cooldown stamina** sopra il `75%` (`KIO_LOOT_THRESHOLD_RATIO`) esegue `KIO_LOOT_MAX_HITS` (`3`) colpi mirati gratis riducendo le notifiche di gruppo dell'~`86%`. |
 | `--downgrade-planets` | Flag booleano | `DOWNGRADE_PLANETS` / `False` | Visita in ordine `plan_tour` tutti i pianeti posseduti sopra livello `0` e li terraforma fino al livello minimo (`0`) lungo l'asse più corto (`<= 8` o `>= 90` in batch fino a `50` step), disabilitando `UPGRADE_MY_PLANETS`. Se `-t` / `BOT_TARGETS` non sono specificati, imposta target vuoti (`[]`, nessuna conquista); se passati esplicitamente (es. `-t red`), conquista anche quelli lasciandoli a livello `0` e usa i cooldown `> 60s` per abbassare i propri pianeti. |
-| `--help-kio` | Flag booleano | `HELP_KIO` / `False` | Aiuta Kio ad espandersi: esclude Kio da qualsiasi attacco/cattura disattivando anche `--camp-kio`, potenzia a livello `5` i suoi pianeti `gray` non-capitale (`len(kio) >= 2`, `with_bio=False`), abbassa a livello `0` i propri pianeti e fino a `25` pianeti nemici attaccabili non-capitale più vicini a Kio (`1000 HP`, `ATK=1`, `DEF=1`), e parcheggia nel santuario più vicino quando in attesa/completato. Senza `-t` / `BOT_TARGETS` parte con target vuoti (`[]`). |
+| `--help-kio` | Flag booleano | `HELP_KIO` / `False` | Aiuta Kio e la attira sui propri pianeti: esclude Kio da qualsiasi attacco/cattura disattivando anche `--camp-kio`, potenzia a livello `5` i suoi pianeti `gray` non-capitale (`len(kio) >= 2`, `with_bio=False`), abbassa a livello `0` prima i propri pianeti più vicini a Kio (e poi tutti gli altri, oltre a eventuali nemici non in `-t`), conquista prima i `red`/`yellow` vicini a Kio (evitando il sabotaggio inutile di colori già in `-t`) trasformandoli in propri pianeti a livello `0`, e parcheggia nel santuario più vicino quando in attesa/completato. Senza `-t` / `BOT_TARGETS` parte con target vuoti (`[]`). |
+| `--max-claim-planets N` | Intero | `MAX_CLAIM_PLANETS` / `0` | Limita la conquista dei pianeti liberi (`white`): se `N > 0`, esclude i `white` finché possiedi `> N` pianeti (oltre al blocco automatico quando `claim_cost > hold`, cioè ~`37` pianeti con stiva `120k`). Utile con `-t white` + `--help-kio`/`--downgrade-planets`. |
 
 ---
 
@@ -159,6 +161,9 @@ uv run python -u -m bot.main -u MioUtente -p MiaPassword -t yellow,kio
 
 # 8. Aiuta Kio a espandersi (potenzia i suoi grigi, indebolisce propri e nemici vicini a lv 0, poi parcheggia al santuario)
 ./run_tmux.sh --help-kio
+
+# 9. Risetta waypoint, conquista red/yellow attirando Kio sui propri pianeti a lv 0, conquista white sotto i 37 pianeti a lv 0
+./run_tmux.sh -t white,yellow,red --help-kio --downgrade-planets --reoptimize-waypoints --setup-waypoints --max-claim-planets 37
 ```
 
 ---
