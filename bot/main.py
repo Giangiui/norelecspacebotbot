@@ -513,7 +513,7 @@ def _kio_lv0_trap_nodes(game, kio_ids):
     return set()
 
 
-def conquer_on_route(game, pid, enabled):
+def conquer_on_route(game, pid, enabled, downgrade=False):
     """Conquista un pianeta di passaggio durante un'intercettazione se valido e sicuro."""
     if not enabled or pid in game.skip or time.time() < game.skip_until.get(pid, 0):
         return False
@@ -547,7 +547,10 @@ def conquer_on_route(game, pid, enabled):
         p_now = game.planet(pid, refresh=True)
         if p_now.get("ball_color") == "gray":
             game.load_gray_if_any(pid)
-        if (p_now.get("level") or 0) < 5:
+        if downgrade:
+            if (p_now.get("level") or 0) > 0:
+                game.downgrade_planet(pid, target_level=0)
+        elif (p_now.get("level") or 0) < 5:
             game.terraform(pid, max_level=5)
     s_after = game.ship()
     if s_after["hp"] < s_after["hull"]:
@@ -817,11 +820,12 @@ def plan_tour(game, here, targets, saved_wps=None, ship=None):
         rem.remove(nxt)
         cur = nxt
 
-    def eval_from(seq, i0, t0_val, cd0_val):
+    def eval_from(seq, i0, t0_val, cd0_val, i_end=None):
         t = t0_val
         cd = cd0_val
         u = here_idx if i0 == 0 else seq[i0 - 1]
-        for k in range(i0, n_t):
+        end_k = n_t if i_end is None else min(n_t, i_end)
+        for k in range(i0, end_k):
             v = seq[k]
             ds = dir_mat[u][v]
             ws = wp_best[v]
@@ -835,12 +839,13 @@ def plan_tour(game, here, targets, saved_wps=None, ship=None):
             u = v
         return t
 
-    # 2) 2-opt con riuso del prefisso e matrice tempi precalcolata
-    best_tot = eval_from(tour_idx, 0, 0.0, wait_cd)
-    max_passes = 2 if n_t > 80 else 4
+    # 2) 2-opt con riuso del prefisso e matrice tempi precalcolata (finestra locale per n > 80)
+    local_win = n_t > 80
+    i_limit = min(n_t - 1, 60) if local_win else max(0, n_t - 1)
+    max_passes = 2 if local_win else 4
     for _ in range(max_passes):
         improved = False
-        for i in range(n_t - 1):
+        for i in range(i_limit):
             pt, pcd = 0.0, wait_cd
             pu = here_idx
             for k in range(i):
@@ -855,15 +860,19 @@ def plan_tour(game, here, targets, saved_wps=None, ship=None):
                     pt += ds
                     pcd = pcd - ds if pcd > ds else 0.0
                 pu = pv
-            for j in range(i + 1, n_t):
+            j_end = min(n_t, i + 25) if local_win else n_t
+            eval_end = min(n_t, j_end + 15) if local_win else n_t
+            seg_best = eval_from(tour_idx, i, pt, pcd, eval_end)
+            for j in range(i + 1, j_end):
                 cand = tour_idx[:i] + tour_idx[i:j + 1][::-1] + tour_idx[j + 1:]
-                ct = eval_from(cand, i, pt, pcd)
-                if ct + 1e-6 < best_tot:
-                    tour_idx, best_tot = cand, ct
+                ct = eval_from(cand, i, pt, pcd, eval_end)
+                if ct + 1e-6 < seg_best:
+                    tour_idx, seg_best = cand, ct
                     improved = True
                     break
         if not improved:
             break
+    best_tot = eval_from(tour_idx, 0, 0.0, wait_cd)
 
     return [target_list[i] for i in tour_idx], best_tot, all_costs
 
@@ -1332,7 +1341,84 @@ def hunt_kio_6000(game, saved_wps, nav_wps, sources, *, desired_wps=None, protec
     return not _kio_alive_targets(game, sancts)
 
 
-def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioritize_djjeck=False, camp_kio=False):
+def _help_kio_step(game, s, here, by_color, own_map, sancts, occupied_by, unattackable,
+                   saved_wps, desired_wps, reoptimize_wps, protected_wps, allow_park=True):
+    """Aiuta Kio a espandersi: potenzia i suoi grigi (no capitale) a lv 5, abbassa propri e nemici vicini a lv 0 e parcheggia nei santuari."""
+    energy = s.get("energy", 0)
+    kio_nodes = [
+        sh.get("next_hop_node_id") or sh.get("current_node_id")
+        for sh in game.kio_ships()
+        if sh.get("next_hop_node_id") or sh.get("current_node_id")
+    ]
+    kio_ref = kio_nodes[0] if kio_nodes else (by_color["kio"][0] if by_color["kio"] else None)
+
+    kio_boost = []
+    if len(by_color["kio"]) >= 2:
+        kio_boost = [
+            nid for nid in by_color["kio"]
+            if time.time() >= game.skip_until.get(nid, 0)
+            and nid not in sancts
+            and nid not in occupied_by
+            and game.planet(nid).get("ball_color") == "gray"
+            and not game.planet(nid).get("is_capital")
+            and (game.planet(nid).get("level") or 0) < 5
+        ]
+
+    if kio_boost and energy >= 20:
+        tour_b, _, _ = plan_tour(game, here, kio_boost, saved_wps=saved_wps, ship=s)
+        up = tour_b[0]
+        log.info("Help Kio (--help-kio): potenzio pianeta grigio di Kio %s a livello 5 (%d in coda)", up, len(kio_boost))
+        if go(game, up, saved_wps, desired_wps, reoptimize=reoptimize_wps, protected_wps=protected_wps):
+            if not game.terraform(up, max_level=5, with_bio=False):
+                game.skip_until[up] = time.time() + 900
+        return True
+
+    my_map = game.my_planets()
+    own_high = [
+        nid for nid, mp in my_map.items()
+        if nid not in sancts
+        and time.time() >= game.skip_until.get(nid, 0)
+        and (mp.get("level") or 0) > 0
+    ]
+    enemy_cand = [
+        nid for nid, owner in own_map.items()
+        if owner is not None
+        and owner != game.player_id
+        and owner != KIO_OWNER_ID
+        and owner not in unattackable
+        and nid not in sancts
+        and nid not in occupied_by
+        and time.time() >= game.skip_until.get(nid, 0)
+        and not game.planet(nid).get("is_capital")
+        and (game.planet(nid).get("level") or 0) > 0
+    ]
+    if kio_ref is not None and len(enemy_cand) > 25:
+        kio_pc = path_costs(game, kio_ref)
+        enemy_cand.sort(key=lambda nid: (kio_pc.get(nid, (1e18, 0))[0], nid))
+    enemy_high = enemy_cand[:25]
+    weaken_targets = list(dict.fromkeys(own_high + enemy_high))
+
+    if weaken_targets and energy >= 20:
+        tour_w, _, _ = plan_tour(game, here, weaken_targets, saved_wps=saved_wps, ship=s)
+        tgt = tour_w[0]
+        log.info("Help Kio (--help-kio): porto pianeta %s a livello 0 per indebolirlo (propri=%d, nemici_vicini=%d)",
+                 tgt, len(own_high), len(enemy_high))
+        if go(game, tgt, saved_wps, desired_wps, reoptimize=reoptimize_wps, protected_wps=protected_wps):
+            if not game.downgrade_planet(tgt, target_level=0):
+                game.skip_until[tgt] = time.time() + 900
+        return True
+
+    if allow_park and sancts and here not in sancts:
+        tour_s, _, _ = plan_tour(game, here, sorted(sancts), saved_wps=saved_wps, ship=s)
+        if tour_s:
+            log.info("Help Kio (--help-kio): parcheggio al santuario %s per non ostacolare Kio", tour_s[0])
+            go(game, tour_s[0], saved_wps, desired_wps, reoptimize=reoptimize_wps, protected_wps=protected_wps)
+            return True
+    return False
+
+
+def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioritize_djjeck=False,
+          camp_kio=False, downgrade_planets=False, help_kio=False):
     game.sync_galaxy_version()
     s = game.ship()
     here = s['current_node_id']
@@ -1341,6 +1427,9 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
     claim_cost = game.estimated_claim_cost()
 
     enabled = set(active_targets)
+    if help_kio:
+        enabled.discard("kio")
+        camp_kio = False
     if prioritize_djjeck:
         enabled.add("red")
     if "white" in enabled and (time.time() < game.skip_whites_until or claim_cost > s['hold']):
@@ -1590,18 +1679,37 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
                           max_direct_s=200.0, max_wp_s=150.0, trap_nodes=kio_all_lv0,
                           desired_wps=protected_wps or None, protected_wps=protected_wps)
             return
-        low_planets = [
-            nid for nid, mp in game.my_planets().items()
-            if (mp.get("level") or 0) < 5 and time.time() >= game.skip_until.get(nid, 0)
-        ]
-        if low_planets and os.getenv("UPGRADE_MY_PLANETS", "1").lower() not in ("0", "false", "no"):
-            tour_up, _, _ = plan_tour(game, here, low_planets, saved_wps=nav_wps, ship=s)
-            up = tour_up[0]
-            log.info("Stamina in ricarica (~%.0fs): sfrutto l'attesa per potenziare %s a livello 5", stamina_wait, up)
-            go(game, up, nav_wps, desired_wps, reoptimize=reoptimize_wps, protected_wps=protected_wps)
-            if not game.terraform(up, max_level=5):
-                game.skip_until[up] = time.time() + 900
+        if help_kio and _help_kio_step(
+            game, s, here, by_color, own_map, sancts, occupied_by, unattackable,
+            nav_wps, desired_wps, reoptimize_wps, protected_wps, allow_park=False,
+        ):
             return
+        if downgrade_planets and not help_kio:
+            high_planets = [
+                nid for nid, mp in game.my_planets().items()
+                if (mp.get("level") or 0) > 0 and time.time() >= game.skip_until.get(nid, 0)
+            ]
+            if high_planets:
+                tour_dn, _, _ = plan_tour(game, here, high_planets, saved_wps=nav_wps, ship=s)
+                dn = tour_dn[0]
+                log.info("Stamina in ricarica (~%.0fs): sfrutto l'attesa per portare %s a livello 0", stamina_wait, dn)
+                go(game, dn, nav_wps, desired_wps, reoptimize=reoptimize_wps, protected_wps=protected_wps)
+                if not game.downgrade_planet(dn, target_level=0):
+                    game.skip_until[dn] = time.time() + 900
+                return
+        elif not help_kio:
+            low_planets = [
+                nid for nid, mp in game.my_planets().items()
+                if (mp.get("level") or 0) < 5 and time.time() >= game.skip_until.get(nid, 0)
+            ]
+            if low_planets and os.getenv("UPGRADE_MY_PLANETS", "1").lower() not in ("0", "false", "no"):
+                tour_up, _, _ = plan_tour(game, here, low_planets, saved_wps=nav_wps, ship=s)
+                up = tour_up[0]
+                log.info("Stamina in ricarica (~%.0fs): sfrutto l'attesa per potenziare %s a livello 5", stamina_wait, up)
+                go(game, up, nav_wps, desired_wps, reoptimize=reoptimize_wps, protected_wps=protected_wps)
+                if not game.terraform(up, max_level=5):
+                    game.skip_until[up] = time.time() + 900
+                return
         if gray_qty < s["hold"] * 0.85 and sources:
             non_empty = [src for src in sources if game.planet_inventory_gray(src) > 0]
             if non_empty:
@@ -1636,21 +1744,48 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
         go(game, wp_next, nav_wps, desired_wps, reoptimize=reoptimize_wps, protected_wps=protected_wps)
         return
     if not tour_nodes:
-        low_planets = [
-            nid for nid, mp in game.my_planets().items()
-            if (mp.get("level") or 0) < 5 and time.time() >= game.skip_until.get(nid, 0)
-        ]
-        if low_planets and os.getenv("UPGRADE_MY_PLANETS", "1").lower() not in ("0", "false", "no"):
-            tour_up, tot_up, _ = plan_tour(game, here, low_planets, saved_wps=nav_wps, ship=s)
-            up = tour_up[0]
-            mp = game.planet(up, refresh=True)
-            log.info('Fine giro: %d pianeti propri sotto livello 5 (%s). Potenzio %s (%s, lv=%s), ~%.0fs totali',
-                     len(low_planets), tour_up[:6], up, mp.get('name'), mp.get('level'), tot_up)
-            go(game, up, nav_wps, desired_wps, reoptimize=reoptimize_wps, protected_wps=protected_wps)
-            if not game.terraform(up, max_level=5):
-                log.warning('Terraform su %s incompleto: pausa 15 min prima di riprovare', up)
-                game.skip_until[up] = time.time() + 900
+        if help_kio:
+            if _help_kio_step(
+                game, s, here, by_color, own_map, sancts, occupied_by, unattackable,
+                nav_wps, desired_wps, reoptimize_wps, protected_wps, allow_park=True,
+            ):
+                return
+            log.info('Help Kio (--help-kio): nessun altro pianeta da preparare, attendo 60s')
+            game.reload_galaxy()
+            time.sleep(60)
             return
+        if downgrade_planets:
+            high_planets = [
+                nid for nid, mp in game.my_planets().items()
+                if (mp.get("level") or 0) > 0 and time.time() >= game.skip_until.get(nid, 0)
+            ]
+            if high_planets:
+                tour_dn, tot_dn, _ = plan_tour(game, here, high_planets, saved_wps=nav_wps, ship=s)
+                dn = tour_dn[0]
+                mp = game.planet(dn, refresh=True)
+                log.info('Downgrade pianeti: %d propri sopra livello 0 (%s). Abbasso %s (%s, lv=%s), ~%.0fs totali',
+                         len(high_planets), tour_dn[:6], dn, mp.get('name'), mp.get('level'), tot_dn)
+                go(game, dn, nav_wps, desired_wps, reoptimize=reoptimize_wps, protected_wps=protected_wps)
+                if not game.downgrade_planet(dn, target_level=0):
+                    log.warning('Downgrade su %s incompleto: pausa 15 min prima di riprovare', dn)
+                    game.skip_until[dn] = time.time() + 900
+                return
+        else:
+            low_planets = [
+                nid for nid, mp in game.my_planets().items()
+                if (mp.get("level") or 0) < 5 and time.time() >= game.skip_until.get(nid, 0)
+            ]
+            if low_planets and os.getenv("UPGRADE_MY_PLANETS", "1").lower() not in ("0", "false", "no"):
+                tour_up, tot_up, _ = plan_tour(game, here, low_planets, saved_wps=nav_wps, ship=s)
+                up = tour_up[0]
+                mp = game.planet(up, refresh=True)
+                log.info('Fine giro: %d pianeti propri sotto livello 5 (%s). Potenzio %s (%s, lv=%s), ~%.0fs totali',
+                         len(low_planets), tour_up[:6], up, mp.get('name'), mp.get('level'), tot_up)
+                go(game, up, nav_wps, desired_wps, reoptimize=reoptimize_wps, protected_wps=protected_wps)
+                if not game.terraform(up, max_level=5):
+                    log.warning('Terraform su %s incompleto: pausa 15 min prima di riprovare', up)
+                    game.skip_until[up] = time.time() + 900
+                return
         log.info('Nessun bersaglio valido (%s): attendo 60s', ",".join(sorted(enabled)))
         game.reload_galaxy()
         time.sleep(60)
@@ -1716,7 +1851,7 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
                     log.info("Waypoint %s sulla strada verso %s: lo salvo di passaggio!", hop, t)
                     if go(game, hop, nav_wps, desired_wps, reoptimize=reoptimize_wps, protected_wps=protected_wps):
                         if hop in valid_set:
-                            conquer_on_route(game, hop, enabled)
+                            conquer_on_route(game, hop, enabled, downgrade=downgrade_planets or help_kio)
                         return
                     break
 
@@ -1729,7 +1864,7 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
                 if hop in red_set and hop in valid_set:
                     log.info("Pianeta di djjeck (%s) sulla strada verso %s: lo conquisto al volo!", hop, t)
                     if go(game, hop, nav_wps, desired_wps, reoptimize=reoptimize_wps, protected_wps=protected_wps):
-                        conquer_on_route(game, hop, {"red"})
+                        conquer_on_route(game, hop, {"red"}, downgrade=downgrade_planets or help_kio)
                         return
                     break
 
@@ -1765,7 +1900,12 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
         p_now = game.planet(t, refresh=True)
         if p_now.get("ball_color") == "gray":
             game.load_gray_if_any(t)
-        if kind in TERRAFORM_COLORS or (p_now.get("level") or 0) < 5:
+        if downgrade_planets or help_kio:
+            if (p_now.get("level") or 0) > 0:
+                log.info('Pianeta %s a livello %s > 0: abbasso fino a livello 0 prima di ripartire',
+                         t, p_now.get('level'))
+                game.downgrade_planet(t, target_level=0)
+        elif kind in TERRAFORM_COLORS or (p_now.get("level") or 0) < 5:
             log.info('Pianeta %s a livello %s < 5: potenzio fino a livello 5 prima di ripartire',
                      t, p_now.get('level'))
             game.terraform(t, max_level=5)
@@ -1810,12 +1950,25 @@ def main():
                         help="Dà priorità assoluta a conquistare tutti i pianeti di djjeck (red) prima di ogni altro target")
     parser.add_argument("--camp-kio", action="store_true",
                         help="Dedica 1 waypoint su Kio: abbattimento prioritario >1 HP (ricarica/riattacco) e razzia mirata da 3 colpi >75%% nei cooldown")
+    parser.add_argument("--downgrade-planets", action="store_true",
+                        help="Fa il giro di tutti i pianeti posseduti (più eventuali target -t) e li porta al livello minimo possibile (0)")
+    parser.add_argument("--help-kio", action="store_true",
+                        help="Aiuta Kio a conquistare più pianeti possibili: abbassa propri e nemici a lv 0, potenzia i suoi grigi a lv 5, non lo attacca e parcheggia nei santuari in attesa")
     args = parser.parse_args()
+    downgrade_planets = args.downgrade_planets or os.getenv("DOWNGRADE_PLANETS", "").lower() in ("1", "true", "yes")
+    help_kio = args.help_kio or os.getenv("HELP_KIO", "").lower() in ("1", "true", "yes")
     if args.targets is None:
-        args.targets = args.targets_pos or parse_targets(os.getenv("BOT_TARGETS", "yellow,kio"))
+        if args.targets_pos:
+            args.targets = args.targets_pos
+        elif os.getenv("BOT_TARGETS", "").strip():
+            args.targets = parse_targets(os.getenv("BOT_TARGETS"))
+        elif downgrade_planets or help_kio:
+            args.targets = []
+        else:
+            args.targets = parse_targets("yellow,kio")
     reopt = args.reoptimize_waypoints or os.getenv("REOPTIMIZE_WAYPOINTS", "").lower() in ("1", "true", "yes")
     prio_djjeck = args.prioritize_djjeck or os.getenv("PRIORITIZE_DJJECK", "").lower() in ("1", "true", "yes")
-    camp_kio = args.camp_kio or os.getenv("CAMP_KIO", "").lower() in ("1", "true", "yes")
+    camp_kio = (args.camp_kio or os.getenv("CAMP_KIO", "").lower() in ("1", "true", "yes")) and not help_kio
 
     logging.basicConfig(level=logging.INFO, stream=sys.stdout,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -1823,8 +1976,9 @@ def main():
     signal.signal(signal.SIGTERM, _sig)
     client = Client(os.getenv("GAME_URL", "https://norelecbot.norelec.it/"), Auth(args.username, args.password))
     game = Game(client)
-    log.info("Loggato come %s (id %s), nave %s | target selezionati: %s | reoptimize_wp=%s | prioritize_djjeck=%s | camp_kio=%s",
-             game.me["username"], game.player_id, game.ship_id, ",".join(args.targets), reopt, prio_djjeck, camp_kio)
+    log.info("Loggato come %s (id %s), nave %s | target selezionati: %s | reoptimize_wp=%s | prioritize_djjeck=%s | camp_kio=%s | downgrade_planets=%s | help_kio=%s",
+             game.me["username"], game.player_id, game.ship_id, ",".join(args.targets) or "nessuno",
+             reopt, prio_djjeck, camp_kio, downgrade_planets, help_kio)
     if args.setup_waypoints:
         saved = {w["node_id"] for w in game.waypoints()}
         kio_ids = [nid for nid, o in game.ownership().items() if o == KIO_OWNER_ID] if camp_kio else []
@@ -1847,7 +2001,8 @@ def main():
                 nav_setup = saved - protected_wps
     while not stop:
         try:
-            cycle(game, args.targets, reoptimize_wps=reopt, prioritize_djjeck=prio_djjeck, camp_kio=camp_kio)
+            cycle(game, args.targets, reoptimize_wps=reopt, prioritize_djjeck=prio_djjeck,
+                  camp_kio=camp_kio, downgrade_planets=downgrade_planets, help_kio=help_kio)
         except ApiError as e:
             log.error("Errore API: %s — pausa 30s", e)
             time.sleep(30)

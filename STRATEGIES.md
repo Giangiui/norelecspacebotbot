@@ -171,10 +171,17 @@ Il bot verifica se una nave di Kio è **attiva** (`is_kio_active_threat`: né re
 ## 8. Post-conquista, Terraforming, Bio e Rinomina
 
 1. **Carico automatico grey ball**: subito dopo ogni conquista andata a buon fine, se il pianeta ha `ball_color == "gray"`, carica le palle disponibili (`load_gray_if_any`).
-2. **Terraforming e Biologia (`terraform`, `buy_missing_bio`)**:
-   - Eseguito dopo claim/conquiste se `kind in TERRAFORM_COLORS` oppure `level < 5`.
-   - Porta `atmosphere` e `temperature` verso `50` in batch fino a `10` step alla volta, calcolando con esattezza quanti step mancano al prossimo cambio di livello (`(rem_a + rem_t) - 20 * max(0, 4 - lvl)`) così da fermarsi immediatamente a comprare le specie mancanti (`grass`, `plants`, `trees`, `herbivores`, `carnivores`) a ogni passaggio di livello (se manca energia attende `25s` e riprova).
-   - Se `UPGRADE_MY_PLANETS` è attivo (default `1`), nei tempi morti di cooldown stamina (`> 60s`) o quando non ci sono nemici, porta a livello 5 i propri pianeti ancora `< 5` (con pausa 15 min se incompleto).
+2. **Terraforming e Biologia (`terraform`, `downgrade_planet`, `buy_missing_bio`)**:
+   - In modalità ordinaria viene eseguito dopo claim/conquiste se `kind in TERRAFORM_COLORS` oppure `level < 5`.
+   - Porta `atmosphere` e `temperature` verso `50` in batch fino a `10` step alla volta, calcolando con esattezza quanti step mancano al prossimo cambio di livello (`(rem_a + rem_t) - 20 * max(0, 4 - lvl)`) così da fermarsi immediatamente a comprare le specie mancanti (`grass`, `plants`, `trees`, `herbivores`, `carnivores`) a ogni passaggio di livello (se manca energia attende `60s` per errori transitori o abortisce subito su errori permanenti come `capital`/`defender`/`sanctuary`/`protected`; con `with_bio=False` salta l'acquisto bio).
+   - Se `UPGRADE_MY_PLANETS` è attivo (default `1`) e non sono attivi `--downgrade-planets` o `--help-kio`, nei tempi morti di cooldown stamina (`> 60s`) o quando non ci sono nemici, porta a livello 5 i propri pianeti ancora `< 5` (con pausa 15 min se incompleto).
+   - Con **`--downgrade-planets` (`DOWNGRADE_PLANETS`)**: disabilita `UPGRADE_MY_PLANETS`; se non sono specificati `-t`/`BOT_TARGETS`, lascia `targets = []` evitando qualsiasi conquista e visita in ordine `plan_tour` (con `2-opt` a finestra locale per `n > 80`) tutti i pianeti posseduti sopra livello `0`. Per ciascuno chiama `downgrade_planet(pid, target_level=0)`: calcola la distanza più breve da un'estremità (`atmosphere` o `temperature <= 8` oppure `>= 90`) ed invia batch fino a `50` step (rispettando `energy // step_cost`), portando l'intero impero — inclusi eventuali nuovi target `-t` appena conquistati — a livello `0`.
+   - Con **`--help-kio` (`HELP_KIO`)**: trasforma il bot in alleato operativo di Kio (`MFNB #134`):
+     1. Rimuove `kio` dai target attivi e disattiva `--camp-kio` (nessun attacco, intercettazione o razzia contro `-3`).
+     2. Quando Kio possiede almeno `2` pianeti, potenzia fino a livello `5` (`with_bio=False`, resa `6` grey/s) i suoi pianeti `gray` non-capitale sprovvisti di navi difensive (`energy >= 20`).
+     3. Abbassa a livello `0` con `downgrade_planet` sia i propri pianeti (`level > 0`) sia fino ai `25` pianeti nemici non-capitale attaccabili e non occupati più vicini a Kio (riducendone la guarnigione a `1000 HP`, `ATK=1`, `DEF=1`).
+     4. Senza `-t`/`BOT_TARGETS` parte con `targets = []`; con `-t` esplicito conquista i bersagli a stamina pronta lasciandoli subito a livello `0`, e dedica i cooldown `> 60s` alla preparazione di cui sopra.
+     5. Quando ha esaurito gli interventi possibili (o ha `energy < 20`), parcheggia nel santuario più vicino (`sanctuaries`) per non ostacolare Kio né ingaggiarla con la propria nave da `6000 HP`.
 3. **Aggiornamento dinamico mappa**: dopo ogni `claim` su un `white`, o quando `sync_galaxy_version()` rileva un cambio di versione del grafo, svuota le cache (`reload_galaxy`); se compaiono nuovi pianeti nei target (`known_targets`), logga il ricalcolo del percorso.
 4. **Rinomina pianeti (`names.py`, `actions.py`)**:
    - Non modifica **mai** la capitale (`is_capital=True`).

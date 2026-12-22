@@ -719,13 +719,14 @@ class Game:
                     else:
                         raise
 
-    def terraform(self, pid, max_level=5, max_steps=120):
-        """Porta atmosfera e temperatura a 50 usando batch fino al prossimo livello e compra le bio."""
+    def terraform(self, pid, max_level=5, max_steps=120, with_bio=True):
+        """Porta atmosfera e temperatura a 50 usando batch fino al prossimo livello e (se richiesto) compra le bio."""
         p = self.planet(pid, refresh=True)
         atm, tmp, lvl = p['atmosphere'], p['temperature'], p['level']
         for _ in range(max_steps):
             if lvl >= max_level and abs(atm - 50) <= 1 and abs(tmp - 50) <= 1:
-                self.buy_missing_bio(pid)
+                if with_bio:
+                    self.buy_missing_bio(pid)
                 log.info('Pianeta %s terraformed', pid)
                 return True
             rem_a, rem_t = abs(atm - 50), abs(tmp - 50)
@@ -738,6 +739,10 @@ class Game:
             try:
                 r = self.terraform_step(pid, attr, increase=val < 50, steps=batch)
             except ApiError as e:
+                msg = e.message.lower()
+                if any(w in msg for w in ('capital', 'defender', 'protect', 'faction', 'sanctuary', 'novice')):
+                    log.warning('Terraform %s non consentito: %s', pid, e.message)
+                    return False
                 log.warning('Terraform: %s — pausa 60s', e.message)
                 time.sleep(60)
                 p = self.planet(pid, refresh=True)
@@ -746,14 +751,76 @@ class Game:
             if r:
                 if attr == 'atmosphere':
                     atm = r.get('new_value', atm)
+                    p['atmosphere'] = atm
                 else:
                     tmp = r.get('new_value', tmp)
+                    p['temperature'] = tmp
                 old_l, new_l = r.get('old_level', lvl), r.get('new_level', lvl)
                 lvl = new_l
+                p['level'] = new_l
+                self._planets[pid] = p
                 if new_l > old_l:
                     log.info('Terraform %s: livello %s -> %s (atm=%s, temp=%s)', pid, old_l, new_l, atm, tmp)
-                    self.buy_missing_bio(pid)
+                    if with_bio:
+                        self.buy_missing_bio(pid)
         return False
+
+    def downgrade_planet(self, pid, target_level=0, max_iters=16):
+        """Porta un pianeta al livello target (default 0: minimo possibile) lungo l'asse più corto."""
+        p = self.planet(pid, refresh=True)
+        ship = self.ship()
+        tf_bonus = max(1, int(ship.get("effective_terraform") or 6))
+        step_cost = max(1, 6 - (tf_bonus - 1))
+        lo = 8 + 10 * target_level
+        hi = 90 - 10 * target_level
+        for _ in range(max_iters):
+            lvl = p.get("level") or 0
+            if lvl <= target_level:
+                self._planets[pid] = p
+                return True
+            atm = p.get("atmosphere", 50)
+            tmp = p.get("temperature", 50)
+            cands = []
+            if atm > lo:
+                cands.append((atm - lo, "atmosphere", False))
+            if atm < hi:
+                cands.append((hi - atm, "atmosphere", True))
+            if tmp > lo:
+                cands.append((tmp - lo, "temperature", False))
+            if tmp < hi:
+                cands.append((hi - tmp, "temperature", True))
+            if not cands:
+                self._planets[pid] = p
+                return True
+            steps_needed, attr, inc = min(cands, key=lambda x: x[0])
+            s_now = self.ship()
+            avail = max(0, (s_now.get("energy") or 0) // step_cost)
+            if avail < 1:
+                log.info("Energia insufficiente per downgrade %s: attendo 15s", pid)
+                time.sleep(15)
+                continue
+            batch = max(1, min(steps_needed, avail, 50))
+            try:
+                r = self.terraform_step(pid, attr, increase=inc, steps=batch)
+            except ApiError as e:
+                if "energy" in e.message.lower():
+                    log.info("Downgrade %s (%s): attendo 15s ricarica energia", pid, e.message)
+                    time.sleep(15)
+                    p = self.planet(pid, refresh=True)
+                    continue
+                log.warning("Downgrade %s fallito: %s", pid, e.message)
+                return False
+            if r:
+                val = r.get("new_value")
+                if val is not None:
+                    p[attr] = val
+                old_l, new_l = r.get("old_level", lvl), r.get("new_level", lvl)
+                p["level"] = new_l
+                self._planets[pid] = p
+                if new_l <= target_level:
+                    log.info("Downgrade %s: livello %s -> %s (%s=%s)", pid, old_l, new_l, attr, p.get(attr))
+                    return True
+        return (self.planet(pid, refresh=True).get("level") or 0) <= target_level
 
     def reload_galaxy(self):
         """La mappa si espande dopo le conquiste bianche: ricarica grafo/proprietà."""

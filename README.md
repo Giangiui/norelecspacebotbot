@@ -41,6 +41,8 @@ Tutte le impostazioni configurabili tramite `.env` (i flag da riga di comando ha
 | `CAMP_KIO` | `false` | Se `1`, `true` o `yes`, dedica 1 waypoint su Kio, dà priorità ad abbatterla se `hp > 1` (con ricarica/riparazione e riattacco) e nei cooldown le fa una razzia mirata sopra il `75%` (equivalente a `--camp-kio`). |
 | `KIO_LOOT_THRESHOLD_RATIO` | `0.75` | Frazione della soglia di riparazione (`hull - 1`) oltre la quale `--camp-kio` saccheggia Kio a `1 HP` durante il cooldown stamina (`0.75` = ~`4.500` palle). |
 | `KIO_LOOT_MAX_HITS` | `3` | Numero massimo di colpi per ogni razzia su Kio a `1 HP` (`3` colpi riducono di ~`58%` il carico limitando a `3` le notifiche di sconfitta nel gruppo). |
+| `DOWNGRADE_PLANETS` | `false` | Se `1`, `true` o `yes`, attiva la modalità downgrade di tutti i propri pianeti (ed eventuali target `-t`) a livello `0` (equivalente a `--downgrade-planets`). |
+| `HELP_KIO` | `false` | Se `1`, `true` o `yes`, attiva il supporto a Kio: potenzia i suoi grigi (no capitale) a livello `5`, abbassa propri e nemici vicini a livello `0` e parcheggia nei santuari (equivalente a `--help-kio`). |
 | `MAX_WAYPOINTS` | `16` | Numero massimo di waypoint custom calcolati oltre al waypoint di default (capitale). |
 | `WAYPOINT_SYMBOL` | `★` | Prefisso applicato ai nomi dei pianeti impostati come waypoint (usato anche da `rename_planets.py`). |
 | `AMMO_MIN_RATIO` | `0.5` | Soglia minima di riempimento stiva (`0.5` = 50% di `hold`) sotto cui la simulazione inserisce un checkpoint di ricarica grey ball (salvo target `gray` auto-sufficienti). |
@@ -126,6 +128,8 @@ Apre Chromium con profilo persistente `./browser_profile`, tenta il login automa
 | `--reoptimize-waypoints` | Flag booleano | `REOPTIMIZE_WAYPOINTS` / `False` | Ricalcola la griglia ideale di waypoint (1 default + fino a `MAX_WAYPOINTS` custom) riutilizzando i waypoint salvati entro peso `<= 75`, poi sostituisce gradualmente quelli obsoleti mentre il bot viaggia, passa entro `90s` o attende la ricarica della stamina. Con `--camp-kio`, riserva `1` slot su Kio e ottimizza i restanti `15`. |
 | `--prioritize-djjeck` | Flag booleano | `PRIORITIZE_DJJECK` / `False` | Aggiunge automaticamente `red` ai target attivi e dà precedenza assoluta a **tutti** i pianeti rossi finché ce ne sono di conquistabili; sospende inoltre il controllo di intercettazione anticipata di Kio a stamina pronta. |
 | `--camp-kio` | Flag booleano | `CAMP_KIO` / `False` | Dedica 1 waypoint sentinella fisso su Kio (mai sostituito da `--reoptimize-waypoints` e mai usato per salti verso altri target). Se Kio è viva (`hp > 1`, es. `6000 HP`), le dà priorità assoluta ricaricando palle grigie e riattaccandola dopo eventuali sconfitte finché non torna a `1 HP`; mentre è a `1 HP`, il contatore interno traccia l'accumulo e **nei 20 minuti di cooldown stamina** sopra il `75%` (`KIO_LOOT_THRESHOLD_RATIO`) esegue `KIO_LOOT_MAX_HITS` (`3`) colpi mirati gratis riducendo le notifiche di gruppo dell'~`86%`. |
+| `--downgrade-planets` | Flag booleano | `DOWNGRADE_PLANETS` / `False` | Visita in ordine `plan_tour` tutti i pianeti posseduti sopra livello `0` e li terraforma fino al livello minimo (`0`) lungo l'asse più corto (`<= 8` o `>= 90` in batch fino a `50` step), disabilitando `UPGRADE_MY_PLANETS`. Se `-t` / `BOT_TARGETS` non sono specificati, imposta target vuoti (`[]`, nessuna conquista); se passati esplicitamente (es. `-t red`), conquista anche quelli lasciandoli a livello `0` e usa i cooldown `> 60s` per abbassare i propri pianeti. |
+| `--help-kio` | Flag booleano | `HELP_KIO` / `False` | Aiuta Kio ad espandersi: esclude Kio da qualsiasi attacco/cattura disattivando anche `--camp-kio`, potenzia a livello `5` i suoi pianeti `gray` non-capitale (`len(kio) >= 2`, `with_bio=False`), abbassa a livello `0` i propri pianeti e fino a `25` pianeti nemici attaccabili non-capitale più vicini a Kio (`1000 HP`, `ATK=1`, `DEF=1`), e parcheggia nel santuario più vicino quando in attesa/completato. Senza `-t` / `BOT_TARGETS` parte con target vuoti (`[]`). |
 
 ---
 
@@ -149,6 +153,12 @@ Apre Chromium con profilo persistente `./browser_profile`, tenta il login automa
 
 # 6. Avvio diretto senza .env passando credenziali da CLI
 uv run python -u -m bot.main -u MioUtente -p MiaPassword -t yellow,kio
+
+# 7. Porta tutti i propri pianeti al livello minimo possibile (0) senza conquistare altri target
+./run_tmux.sh --downgrade-planets
+
+# 8. Aiuta Kio a espandersi (potenzia i suoi grigi, indebolisce propri e nemici vicini a lv 0, poi parcheggia al santuario)
+./run_tmux.sh --help-kio
 ```
 
 ---
