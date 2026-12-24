@@ -1098,7 +1098,7 @@ def _pick_kio_loot_plan(game, ship, here, saved_wps, sancts, *, threshold_ratio=
 
 def has_kio_loot_raid(game, ship, here, saved_wps, sancts, *, threshold_ratio=None,
                       max_direct_s=240.0, max_wp_s=260.0):
-    """True se conviene andare a svuotare la stiva di Kio a 1 HP durante il cooldown."""
+    """True se conviene andare a svuotare la stiva di Kio a 1 HP."""
     return _pick_kio_loot_plan(
         game, ship, here, saved_wps, sancts,
         threshold_ratio=threshold_ratio, max_direct_s=max_direct_s, max_wp_s=max_wp_s,
@@ -1106,7 +1106,7 @@ def has_kio_loot_raid(game, ship, here, saved_wps, sancts, *, threshold_ratio=No
 
 
 def raid_kio_loot(game, saved_wps, *, desired_wps=None, protected_wps=(), threshold_ratio=None, max_hits=None):
-    """Durante il cooldown stamina raggiunge Kio a 1 HP (>75% palle) ed esegue pochi colpi mirati (default 3)."""
+    """Quando in attesa raggiunge Kio a 1 HP (>75% palle) ed esegue pochi colpi mirati (default 3)."""
     ratio = KIO_LOOT_THRESHOLD_RATIO if threshold_ratio is None else threshold_ratio
     hits_cap = KIO_LOOT_MAX_HITS if max_hits is None else max(1, int(max_hits))
     sancts = game.sanctuaries()
@@ -1463,9 +1463,9 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
         enabled.discard("white")
 
     raw_targets = [nid for c in ALL_COLORS if c in enabled for nid in by_color[c]]
-    log.info('Stato nave: nodo=%s hp=%s/%s gray=%s/%s energy=%s/%s jump_cd=%.0fs stamina_cd=%.0fs | bianchi=%d gialli=%d rossi=%d kio=%d fonti=%d | attivi=%s',
+    log.info('Stato nave: nodo=%s hp=%s/%s gray=%s/%s energy=%s/%s jump_cd=%.0fs | bianchi=%d gialli=%d rossi=%d kio=%d fonti=%d | attivi=%s',
              here, s['hp'], s['hull'], gray_qty, s['hold'], s.get('energy', 0), s.get('battery_capacity', 1200),
-             max(0.0, (s.get('jump_cooldown_until') or 0) - time.time()), game.attack_wait_secs(s),
+             max(0.0, (s.get('jump_cooldown_until') or 0) - time.time()),
              len(by_color["white"]), len(by_color["yellow"]), len(by_color["red"]), len(by_color["kio"]),
              len(sources), ",".join(c for c in ALL_COLORS if c in enabled) or "nessuno")
 
@@ -1530,16 +1530,6 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
     kio_loot_hits = max(1, int(os.getenv("KIO_LOOT_MAX_HITS", str(KIO_LOOT_MAX_HITS))))
     if camp_kio:
         update_kio_ball_counter(game)
-        def _camp_wait_hook():
-            if has_priority_kio_hunt(game, sancts):
-                return True
-            if game.attack_wait_secs() > 60 and has_kio_loot_raid(
-                game, game.ship(), game.ship()["current_node_id"], saved_wps, sancts,
-                threshold_ratio=kio_loot_ratio,
-            ):
-                return True
-            return False
-        game.stamina_wait_hook = _camp_wait_hook
         if has_priority_kio_hunt(game, sancts):
             log.warning("Presidio Kio (--camp-kio): MFNB #134 viva (>1 HP)! Priorità assoluta ad abbatterla!")
             ok_hunt = hunt_kio_6000(
@@ -1554,8 +1544,6 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
             go(game, kio_camp_wp, nav_wps, desired_wps=protected_wps,
                reoptimize=reoptimize_wps, protected_wps=protected_wps)
             return
-    else:
-        game.stamina_wait_hook = None
     for cand in raw_targets:
         if cand in game.skip or time.time() < game.skip_until.get(cand, 0):
             continue
@@ -1687,13 +1675,11 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
                 return
 
     tour_nodes = list(dict.fromkeys(tour_candidates))
-    stamina_wait = game.attack_wait_secs(s)
-    white_only = bool(tour_nodes) and all(nid in by_color["white"] for nid in tour_nodes)
 
-    # Intercettazione opportunistica gratis di Kio con cariche pronte solo se rapidissima e su nostri pianeti
+    # Intercettazione opportunistica gratis di Kio solo se rapidissima e su nostri pianeti
     kio_intercept_wps = nav_wps if camp_kio else saved_wps
     kio_trap_set = set() if camp_kio else kio_all_lv0
-    if tour_nodes and stamina_wait <= 60 and "kio" in enabled and not game.djjeck_purge:
+    if tour_nodes and "kio" in enabled and not game.djjeck_purge:
         if has_fast_kio_intercept(game, s, here, kio_intercept_wps, my_nodes, sancts,
                                   allow_any_target=False, max_direct_s=90.0, max_wp_s=75.0,
                                   trap_nodes=kio_trap_set):
@@ -1702,73 +1688,7 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
                           desired_wps=protected_wps or None, protected_wps=protected_wps)
             return
 
-    if tour_nodes and not white_only and stamina_wait > 60:
-        if camp_kio and has_kio_loot_raid(
-            game, s, here, saved_wps, sancts, threshold_ratio=kio_loot_ratio
-        ):
-            raid_kio_loot(
-                game, saved_wps, desired_wps=protected_wps or None,
-                protected_wps=protected_wps, threshold_ratio=kio_loot_ratio, max_hits=kio_loot_hits,
-            )
-            return
-        if reoptimize_wps and needed_wps:
-            tour_wp, _, _ = plan_tour(game, here, needed_wps, saved_wps=nav_wps, ship=s)
-            wp_next = tour_wp[0]
-            log.info("Stamina in ricarica (~%.0fs): sfrutto l'attesa per impostare waypoint %s", stamina_wait, wp_next)
-            go(game, wp_next, nav_wps, desired_wps, reoptimize=reoptimize_wps, protected_wps=protected_wps)
-            return
-        if "kio" in enabled and not camp_kio and has_fast_kio_intercept(
-            game, s, here, saved_wps, my_nodes, sancts,
-            allow_any_target=True, max_direct_s=200.0, max_wp_s=150.0, trap_nodes=kio_all_lv0,
-        ):
-            log.info("Stamina in ricarica (~%.0fs): intercetto gratis MFNB #134 facilmente raggiungibile!", stamina_wait)
-            intercept_kio(game, saved_wps, enabled=enabled, allow_any_target=True,
-                          max_direct_s=200.0, max_wp_s=150.0, trap_nodes=kio_all_lv0,
-                          desired_wps=protected_wps or None, protected_wps=protected_wps)
-            return
-        if help_kio and _help_kio_step(
-            game, s, here, by_color, own_map, sancts, occupied_by, unattackable,
-            nav_wps, desired_wps, reoptimize_wps, protected_wps, allow_park=False, enabled=enabled,
-        ):
-            return
-        if downgrade_planets and not help_kio:
-            high_planets = [
-                nid for nid, mp in game.my_planets().items()
-                if (mp.get("level") or 0) > 0 and time.time() >= game.skip_until.get(nid, 0)
-            ]
-            if high_planets:
-                tour_dn, _, _ = plan_tour(game, here, high_planets, saved_wps=nav_wps, ship=s)
-                dn = tour_dn[0]
-                log.info("Stamina in ricarica (~%.0fs): sfrutto l'attesa per portare %s a livello 0", stamina_wait, dn)
-                go(game, dn, nav_wps, desired_wps, reoptimize=reoptimize_wps, protected_wps=protected_wps)
-                if not game.downgrade_planet(dn, target_level=0):
-                    game.skip_until[dn] = time.time() + 900
-                return
-        elif not help_kio:
-            low_planets = [
-                nid for nid, mp in game.my_planets().items()
-                if (mp.get("level") or 0) < 5 and time.time() >= game.skip_until.get(nid, 0)
-            ]
-            if low_planets and os.getenv("UPGRADE_MY_PLANETS", "1").lower() not in ("0", "false", "no"):
-                tour_up, _, _ = plan_tour(game, here, low_planets, saved_wps=nav_wps, ship=s)
-                up = tour_up[0]
-                log.info("Stamina in ricarica (~%.0fs): sfrutto l'attesa per potenziare %s a livello 5", stamina_wait, up)
-                go(game, up, nav_wps, desired_wps, reoptimize=reoptimize_wps, protected_wps=protected_wps)
-                if not game.terraform(up, max_level=5):
-                    game.skip_until[up] = time.time() + 900
-                return
-        if gray_qty < s["hold"] * 0.85 and sources:
-            non_empty = [src for src in sources if game.planet_inventory_gray(src) > 0]
-            if non_empty:
-                tour_src, _, _ = plan_tour(game, here, non_empty, saved_wps=nav_wps, ship=s)
-                src = tour_src[0]
-                log.info("Stamina in ricarica (~%.0fs): sfrutto l'attesa per ricaricare palle grigie @ %s",
-                         stamina_wait, src)
-                go(game, src, nav_wps, desired_wps, reoptimize=reoptimize_wps, protected_wps=protected_wps)
-                game.load_gray(src)
-                return
-
-    if not tour_nodes and camp_kio and stamina_wait > 60 and has_kio_loot_raid(
+    if not tour_nodes and camp_kio and has_kio_loot_raid(
         game, s, here, saved_wps, sancts, threshold_ratio=kio_loot_ratio
     ):
         raid_kio_loot(
@@ -1996,7 +1916,7 @@ def main():
     parser.add_argument("--prioritize-djjeck", action="store_true",
                         help="Dà priorità assoluta a conquistare tutti i pianeti di djjeck (red) prima di ogni altro target")
     parser.add_argument("--camp-kio", action="store_true",
-                        help="Dedica 1 waypoint su Kio: abbattimento prioritario >1 HP (ricarica/riattacco) e razzia mirata da 3 colpi >75%% nei cooldown")
+                        help="Dedica 1 waypoint su Kio: abbattimento prioritario >1 HP (ricarica/riattacco) e razzia mirata da 3 colpi >75%% a fine giro")
     parser.add_argument("--downgrade-planets", action="store_true",
                         help="Fa il giro di tutti i pianeti posseduti (più eventuali target -t) e li porta al livello minimo possibile (0)")
     parser.add_argument("--help-kio", action="store_true",

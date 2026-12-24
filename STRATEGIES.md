@@ -74,7 +74,7 @@ Ogni volta che la nave si trova su un nodo appartenente a `desired_wps` e non an
 1. **Setup iniziale (`--setup-waypoints`)**: prima di iniziare il loop delle conquiste, visita e salva tutti i waypoint mancanti in ordine `plan_tour`.
 2. **Al volo prima di partire (`<= 90s`)**: fuori da `priority_mode`, se un `needed_wps` dista `<= 90s` dalla posizione attuale, devia per salvarlo subito.
 3. **Di passaggio lungo la rotta**: se per il prossimo target non conviene un `jump`, controlla `shortest_path_nodes(here, t)`: se uno dei nodi intermedi è in `needed_wps`, si ferma a salvarlo (e lo conquista se è un target valido) prima di proseguire.
-4. **Durante l'attesa della stamina (`stamina_wait > 60s`)** o **a fine giro (`not tour_nodes`)**: sfrutta i tempi morti per andare a impostare il waypoint ottimale successivo.
+4. **A fine giro (`not tour_nodes`)**: quando non restano target pianeta, visita gli eventuali `needed_wps` mancanti.
 
 ---
 
@@ -86,30 +86,24 @@ Prima di partire verso il primo target del tour, il bot simula la sequenza `tour
 - **Auto-ricarica su target grigi (`can_self_refill`)**: se il pianeta bersaglio non è `white`, ha `ball_color == "gray"` e in stiva ci sono almeno `2 * est_step_cost` palle, **non** forza il rifornimento preventivo perché ricaricherà direttamente dal pianeta conquistato.
 - Se serve un checkpoint (`plan[0][0] == "refill"`), `pick_best_source()` sceglie la sorgente grigia propria che minimizza il tempo totale `detour(here -> src, anche via jump) + volo(src -> next_target)`. Se quella sorgente ha inventario `0`, prova la migliore sorgente alternativa non vuota.
 - Prima di caricare da un pianeta (`load_gray`), chiama `discard_non_gray_balls()` per distruggere eventuali loot di altri colori che bloccherebbero spazio in stiva.
-- Durante la ricarica stamina (`stamina_wait > 60s`), se la stiva è sotto `85%` (`gray_qty < hold * 0.85`), il bot può sfruttare l'attesa per rifornirsi.
 
 ---
 
-## 5. Stamina, Energia, Combattimenti Navi e Riparazioni
+## 5. Combattimenti Navi, Conquiste e Riparazioni
 
-### Differenza fra attacchi tra navi e conquiste
+### Attacchi tra navi e conquiste senza stamina
 - **Attacchi nave → nave (`/api/ships/{id}/attack-ship`)**: **gratuiti** (`0` cariche stamina, `0` batteria).
-- **Conquiste (`/api/planets/{pid}/conquer`)**: consumano carica stamina (`ATTACK_CHARGES_MAX = 3`, 1 carica ogni `ATTACK_CHARGE_SECS = 1200s`) e frazione batteria (`ATTACK_ENERGY_BATTERY_FRACTION = 0.5`).
-
-`attack_wait_secs()` calcola il massimo tra:
-- l'attesa finché non è disponibile almeno 1 carica (`attack_recharged_at - (MAX - 1) * CHARGE_SECS - now`);
-- il tempo stimato di ricarica batteria fino a `battery_capacity * ATTACK_ENERGY_BATTERY_FRACTION` usando `(generator_production - energy_consumption_idle)`.
+- **Conquiste (`/api/planets/{pid}/conquer`)**: **gratuite** (`0` cariche stamina, `0` batteria dopo l'eliminazione server-side della stamina). Il bot non calcola né attende alcun timer di ricarica o soglia minima di batteria prima di conquistare.
 
 ### Sequenza di combattimento e conquista (`conquer`, `clear_kio_mfnb`, `_fight_blocking_ship`)
-1. Su pianeti `kio`: `clear_kio_mfnb(pid)` verifica `detected_ships(pid)` e abbatte eventuali navi `MFNB` / `owner_id == -3` con `hp > 1` **senza attendere la stamina**, riparando prima/dopo se `hp < hull` o subisce danni.
+1. Su pianeti `kio`: `clear_kio_mfnb(pid)` verifica `detected_ships(pid)` e abbatte eventuali navi `MFNB` / `owner_id == -3` con `hp > 1` prima della conquista, riparando prima/dopo se `hp < hull` o subisce danni.
 2. In `conquer(pid)`:
-   - **Pre-controllo difensori prima della stamina**: se `detected_ships(pid)` mostra già una nave del proprietario del pianeta o di `@djjeck` (`owner_id == 2`), la gestisce subito **senza aspettare i 20 minuti di stamina**:
+   - **Pre-controllo difensori**: se `detected_ships(pid)` mostra già una nave del proprietario del pianeta o di `@djjeck` (`owner_id == 2`), la gestisce subito:
      - se la nave appartiene a `@djjeck` (`owner_id == 2` o username `djjeck`), **non** la attacca e mette il pianeta in pausa per 30 minuti (`skip_until`);
      - altrimenti la attacca gratuitamente (`_fight_blocking_ship`).
-   - Attende `wait_attack_ready()` e invia `POST /conquer`.
+   - Invia direttamente `POST /conquer`.
    - Gestisce automaticamente risposte `4xx`:
      - `"defender ship"` / `"blocks conquest"` → esegue scansione difensori (fino a 2 retry da 5s se non ancora rilevata, altrimenti skip 30 min) e applica la stessa regola sopra;
-     - `"cooldown"` / `"stamina"` / `"charge"` / `"energy"` / `"battery"` → attende `wait_attack_ready()` (o 20s) e ritenta;
      - `"damaged"` → chiama `repair()` e ritenta;
      - `"faction"` / `"ally"` / `"cannot be conquered"` → aggiunge `owner_id` a `allied_owners` e salta il pianeta per 1 ora.
 3. Riparazione scafo (`repair`): eseguita a inizio ciclo se `hp < hull * HULL_MIN_RATIO` (`0.9`) e al termine di una conquista/combattimento se `hp < hull`.
@@ -122,7 +116,7 @@ Il bot dispone di **tre livelli** di gestione per `@djjeck` (`owner_id == 2`, co
 
 1. **Modalità forzata (`--prioritize-djjeck`)**:
    - Aggiunge automaticamente `red` a `enabled` indipendentemente dai target richiesti;
-   - Finché esistono bersagli rossi validi, sostituisce l'intero tour con i soli `red_targets` e disattiva l'intercettazione anticipata di Kio a stamina pronta.
+   - Finché esistono bersagli rossi validi, sostituisce l'intero tour con i soli `red_targets` e disattiva l'intercettazione anticipata di Kio lungo il tour.
 2. **Controllo dinamico a isteresi (senza `--prioritize-djjeck`, quando `"red"` è nei target e `@djjeck` è attaccabile)**:
    - Se `@djjeck` possiede **`> 33` pianeti**, attiva `game.djjeck_purge = True` (obiettivo riportarlo `<= 29`, sotto la soglia di espansione/costo `37`).
    - **Sinergia con Kio durante `djjeck_purge`**: se le navi di Kio sono localizzate, i pianeti rossi su cui Kio sta già volando oppure entro peso Dijkstra `<= 125` da Kio vengono temporaneamente esclusi da `far_reds` (*"li attacca Kio gratis"*), così il bot attacca i rossi lontani mentre Kio erode quelli vicini.
@@ -147,19 +141,19 @@ Simula fino a 5 mosse future di Kio usando:
 Quando `--camp-kio` è attivo (anche se `kio` non è in `-t` oppure durante `--prioritize-djjeck` / `djjeck_purge`):
 - **Selezione e protezione di 1 waypoint sentinella (`pick_kio_camp_waypoint`)**: sceglie `1` nodo dedicato su Kio secondo priorità deterministica — (1) pianeta Kio `lv=0`, (2) capitale provvisoria di Kio, (3) primo pianeta di Kio disponibile, (4) nodo attuale/destinazione di `MFNB #134` (preferendo a parità un nodo già salvato per evitare rotazioni inutili). Lo blocca in `fixed_custom` / `protected_wps` occupando `1` dei `16` slot custom: `--reoptimize-waypoints` non lo sposta né lo rimpiazza mai (ottimizzando gli altri `15`), e se non è ancora salvato il bot lo visita e lo salva subito (anche in `--setup-waypoints`).
 - **Isolamento dalla navigazione ordinaria (`nav_wps = saved_wps - protected_wps`)**: tutte le pianificazioni e i viaggi non-Kio (`plan_tour`, `build_checkpoints`, `near_wps`, `needed_wps`, rifornimenti grey ball, terraform, catture al volo e `go(t)`) ricevono `nav_wps`, quindi **non usano mai** il waypoint sentinella di Kio come scorciatoia.
-- **Priorità assoluta se viva (`hp > 1`, es. `6000 HP` — `hunt_kio_6000`)**: se `MFNB #134` ha `hp > 1` (compresa un'eventuale Kio ferita sotto metà vita, inseguita con `track_wounded=True`), `--camp-kio` interrompe subito anche `wait_attack_ready()` (`w > 10s`) e le dà la precedenza prima delle conquiste: verifica prima scorte/HP (richiedendo almeno `min(hold * 0.5, max(hull * 2, 12000))` grey ball se deve viaggiare verso Kio piena per coprire una eventuale riparazione `2x` su nodo nemico), altrimenti passa sulla miglior sorgente grigia (`pick_best_source` / `plan_tour` — camminando senza `/jump` se ridotta a `1 HP` poiché il server vieta i salti a `1 HP` — caricando e riparando al `1x` della colonia), poi usa tutto `saved_wps` per raggiungerla e riattaccarla fino a ridurla a `1 HP` (azzerando il contatore palle).
-- **Contatore interno delle palle e razzia mirata >75% / 3 colpi a `1 HP` nei cooldown (`update_kio_ball_counter`, `raid_kio_loot`)**: il bot calcola la produzione grigia dei pianeti grigi/capitale di Kio (`_kio_gray_income_rate` con `production_efficiency`) e mantiene in memoria e in `.kio_balls_cache.json` una stima continua delle palle accumulate a `1 HP`. Nei **20 minuti di cooldown stamina** (`stamina_wait > 60` sia a inizio ciclo sia ogni `<= 20s` dentro `wait_attack_ready()`), se Kio è ferma a `1 HP` e supera il **`75%`** del costo di riparazione (`hull - 1` = `~4.500` palle, `KIO_LOOT_THRESHOLD_RATIO`), la raggiunge con `saved_wps`, assicura spazio in stiva (`ensure_loot_space`) ed esegue **`KIO_LOOT_MAX_HITS` (`3`)** attacchi gratis (`loot = qty // 4` per colpo, cioè `~57.8%` asportato scendendo intorno a `~1.960` palle) aggiornando poi la stima residua a `3 * last_loot`. Questo riduce le notifiche di sconfitta da `~25` a `3` per raid (~`4` msg/ora invece di `~29`) mantenendo oltre `8` minuti di margine sotto `5.999`.
+- **Priorità assoluta se viva (`hp > 1`, es. `6000 HP` — `hunt_kio_6000`)**: se `MFNB #134` ha `hp > 1` (compresa un'eventuale Kio ferita sotto metà vita, inseguita con `track_wounded=True`), `--camp-kio` le dà la precedenza prima delle conquiste: verifica prima scorte/HP (richiedendo almeno `min(hold * 0.5, max(hull * 2, 12000))` grey ball se deve viaggiare verso Kio piena per coprire una eventuale riparazione `2x` su nodo nemico), altrimenti passa sulla miglior sorgente grigia (`pick_best_source` / `plan_tour` — camminando senza `/jump` se ridotta a `1 HP` poiché il server vieta i salti a `1 HP` — caricando e riparando al `1x` della colonia), poi usa tutto `saved_wps` per raggiungerla e riattaccarla fino a ridurla a `1 HP` (azzerando il contatore palle).
+- **Contatore interno delle palle e razzia mirata >75% / 3 colpi a `1 HP` (`update_kio_ball_counter`, `raid_kio_loot`)**: il bot calcola la produzione grigia dei pianeti grigi/capitale di Kio (`_kio_gray_income_rate` con `production_efficiency`) e mantiene in memoria e in `.kio_balls_cache.json` una stima continua delle palle accumulate a `1 HP`. Quando non ci sono target pianeta (`not tour_nodes`), se Kio è ferma a `1 HP` e supera il **`75%`** del costo di riparazione (`hull - 1` = `~4.500` palle, `KIO_LOOT_THRESHOLD_RATIO`), la raggiunge con `saved_wps`, assicura spazio in stiva (`ensure_loot_space`) ed esegue **`KIO_LOOT_MAX_HITS` (`3`)** attacchi gratis (`loot = qty // 4` per colpo, cioè `~57.8%` asportato scendendo intorno a `~1.960` palle) aggiornando poi la stima residua a `3 * last_loot`.
 
 ### Intercettazione gratuita opportunistica e trappola capitale `lv=0` (`KEEP_KIO_LV0_TRAP=1`)
 Il bot verifica se una nave di Kio è **attiva** (`is_kio_active_threat`: né relitto `hp <= 1`, né in ritirata `hp < hull / 2`), fuori dai santuari e non temporaneamente ignorata (`kio_ignored_target`):
 
 - **Preservazione della trappola `lv=0`**: se `KEEP_KIO_LV0_TRAP` è attivo (default `1`) e Kio possiede `>= 2` pianeti di cui almeno uno a `level > 0` e uno a `level == 0`, il bot esclude dai bersagli (`cycle` e `conquer_on_route`) i pianeti Kio `lv=0` per conquistare sempre prima i `lv 1..5` e lasciare il pianeta `lv=0` (`1` grey ball/sec = ~100 min di riparazione a `1 HP`) come capitale provvisoria di Kio.
-- **Reset gratuito sulla trappola `lv=0`**: se `MFNB #134` è parcheggiata su un pianeta Kio `lv=0` appena riparata (`hp >= hull / 2`) ed è raggiungibile in fretta (`<= 180s` diretto o `<= 175s` via jump), il bot la riporta subito a `1 HP` gratis (0 stamina) anche con cariche pronte (e fino a 2 colpi aggiuntivi se rilascia loot `>= 400`), resettando altri ~100 min di produzione.
+- **Reset gratuito sulla trappola `lv=0`**: se `MFNB #134` è parcheggiata su un pianeta Kio `lv=0` appena riparata (`hp >= hull / 2`) ed è raggiungibile in fretta (`<= 180s` diretto o `<= 175s` via jump), il bot la riporta subito a `1 HP` gratis anche prima del tour (e fino a 2 colpi aggiuntivi se rilascia loot `>= 400`), resettando altri ~100 min di produzione.
 - **Durante la navigazione di conquista**: `watch_kio=False` in `go(t)` → **non interrompe mai** un viaggio verso un pianeta da conquistare.
-- **Con cariche pronte (`stamina_wait <= 60`, `tour_nodes` presente, fuori da `djjeck_purge`)**:
-  - Priorità assoluta alle conquiste; oltre al reset della trappola `lv=0`, intercetta `MFNB #134` gratis solo se Kio è diretta o ferma **su un nostro pianeta (`my_nodes`)** e raggiungibile rapidamente entro **`90s` diretto** o **`75s` via jump** (`my_eta <= kio_rem + 30` se in volo, `my_eta <= 35` se ferma), **senza imboscate multi-hop** (`allow_ambush=False`).
-- **In cooldown stamina (`stamina_wait > 60`) o senza altri target pianeta (`not tour_nodes`)**:
-  - Se `--camp-kio` **non** è attivo, amplia il raggio a qualsiasi nodo attivo non-santuario entro **`200s` diretto** o **`150s` via jump** (`allow_any_target=True`, `allow_ambush=True`); con `--camp-kio`, l'abbattimento prioritario `> 1 HP` (`hunt_kio_6000`) scatta già a inizio ciclo e il cooldown `> 60s` viene usato per le razzie sulla stiva a `1 HP`.
+- **Con target pianeta presenti (`tour_nodes` presente, fuori da `djjeck_purge`)**:
+  - Priorità alle conquiste; oltre al reset della trappola `lv=0`, intercetta `MFNB #134` gratis solo se Kio è diretta o ferma **su un nostro pianeta (`my_nodes`)** e raggiungibile rapidamente entro **`90s` diretto** o **`75s` via jump** (`my_eta <= kio_rem + 30` se in volo, `my_eta <= 35` se ferma), **senza imboscate multi-hop** (`allow_ambush=False`).
+- **Senza altri target pianeta (`not tour_nodes`)**:
+  - Se `--camp-kio` **non** è attivo, amplia il raggio a qualsiasi nodo attivo non-santuario entro **`200s` diretto** o **`150s` via jump** (`allow_any_target=True`, `allow_ambush=True`); con `--camp-kio`, l'abbattimento prioritario `> 1 HP` (`hunt_kio_6000`) scatta già a inizio ciclo e a fine giro viene eseguita l'eventuale razzia sopra il `75%` a `1 HP`.
 
 **Condizioni di rientro immediato (`wait_arrival` / `intercept_kio`)**:
 - Kio va fuori combattimento (`hp <= 1` o `hp < hull / 2`);
@@ -174,13 +168,13 @@ Il bot verifica se una nave di Kio è **attiva** (`is_kio_active_threat`: né re
 2. **Terraforming e Biologia (`terraform`, `downgrade_planet`, `buy_missing_bio`)**:
    - In modalità ordinaria viene eseguito dopo claim/conquiste se `kind in TERRAFORM_COLORS` oppure `level < 5`.
    - Porta `atmosphere` e `temperature` verso `50` in batch fino a `10` step alla volta, calcolando con esattezza quanti step mancano al prossimo cambio di livello (`(rem_a + rem_t) - 20 * max(0, 4 - lvl)`) così da fermarsi immediatamente a comprare le specie mancanti (`grass`, `plants`, `trees`, `herbivores`, `carnivores`) a ogni passaggio di livello (se manca energia attende `60s` per errori transitori o abortisce subito su errori permanenti come `capital`/`defender`/`sanctuary`/`protected`; con `with_bio=False` salta l'acquisto bio).
-   - Se `UPGRADE_MY_PLANETS` è attivo (default `1`) e non sono attivi `--downgrade-planets` o `--help-kio`, nei tempi morti di cooldown stamina (`> 60s`) o quando non ci sono nemici, porta a livello 5 i propri pianeti ancora `< 5` (con pausa 15 min se incompleto).
+   - Se `UPGRADE_MY_PLANETS` è attivo (default `1`) e non sono attivi `--downgrade-planets` o `--help-kio`, quando non ci sono target pianeta porta a livello 5 i propri pianeti ancora `< 5` (con pausa 15 min se incompleto).
    - Con **`--downgrade-planets` (`DOWNGRADE_PLANETS`)**: disabilita `UPGRADE_MY_PLANETS`; se non sono specificati `-t`/`BOT_TARGETS`, lascia `targets = []` evitando qualsiasi conquista e visita in ordine `plan_tour` (con `2-opt` a finestra locale per `n > 80`) tutti i pianeti posseduti sopra livello `0`. Per ciascuno chiama `downgrade_planet(pid, target_level=0)`: calcola la distanza più breve da un'estremità (`atmosphere` o `temperature <= 8` oppure `>= 90`) ed invia batch fino a `50` step (rispettando `energy // step_cost`), portando l'intero impero — inclusi eventuali nuovi target `-t` appena conquistati — a livello `0`.
    - Con **`--help-kio` (`HELP_KIO`)**: trasforma il bot in alleato operativo di Kio (`MFNB #134`) attirandola sui propri pianeti:
      1. Rimuove `kio` dai target attivi, disattiva `--camp-kio` (nessun attacco, intercettazione o razzia contro `-3`) e disattiva l'esclusione esca dei `red` vicini a Kio in `djjeck_purge`.
      2. Quando Kio possiede almeno `2` pianeti, potenzia fino a livello `5` (`with_bio=False`, resa `6` grey/s) i suoi pianeti `gray` non-capitale sprovvisti di navi difensive (`energy >= 20`).
      3. Abbassa a livello `0` con `downgrade_planet` i propri pianeti non-capitale (`level > 0`), lasciando intatta la propria capitale (invulnerabile a Kio, così mantiene produzione grigia `6/s` per pagare i claim `white`) e dando **priorità ai `30` più vicini a Kio** per liberarle subito un anello di bersagli a guarnigione minima (`1000 HP`, `ATK=1`, `DEF=1`), ed evita di sprecare energia/ascension sabotando pianeti nemici i cui colori sono già inclusi nei `-t` attivi.
-     4. Senza `-t`/`BOT_TARGETS` parte con `targets = []`; con `-t` esplicito (es. `-t white,yellow,red`) dà priorità ai `15` bersagli non-bianchi più vicini a Kio trasformando prima `red` (concorrenti) e `yellow` (`[REGNP]`, normalmente immuni a Kio) in **tuoi** pianeti a livello `0`. Quando restano solo `white` (con soglia opzionale `--max-claim-planets N` o `claim_cost <= hold`), sceglie automaticamente **il `white` più vicino a Kio** (`kio_ref`), lo rivendica senza attendere la stamina e lo porta subito a `level = 0` così Kio lo conquista in pochissimi salti.
+     4. Senza `-t`/`BOT_TARGETS` parte con `targets = []`; con `-t` esplicito (es. `-t white,yellow,red`) dà priorità ai `15` bersagli non-bianchi più vicini a Kio trasformando prima `red` (concorrenti) e `yellow` (`[REGNP]`, normalmente immuni a Kio) in **tuoi** pianeti a livello `0`. Quando restano solo `white` (con soglia opzionale `--max-claim-planets N` o `claim_cost <= hold`), sceglie automaticamente **il `white` più vicino a Kio** (`kio_ref`), lo rivendica e lo porta subito a `level = 0` così Kio lo conquista in pochissimi salti.
      5. Quando ha esaurito gli interventi possibili (o ha `energy < 20`), parcheggia nel santuario più vicino (`sanctuaries`) per non ostacolare Kio né ingaggiarla con la propria nave da `6000 HP`.
 3. **Aggiornamento dinamico mappa**: dopo ogni `claim` su un `white`, o quando `sync_galaxy_version()` rileva un cambio di versione del grafo, svuota le cache (`reload_galaxy`); se compaiono nuovi pianeti nei target (`known_targets`), logga il ricalcolo del percorso.
 4. **Rinomina pianeti (`names.py`, `actions.py`)**:

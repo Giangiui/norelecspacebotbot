@@ -43,7 +43,6 @@ class Game:
         self.kio_ignored_target = {}
         self.known_kio_ship_ids = {33}
         self.kio_ball_tracker = {}
-        self.stamina_wait_hook = None
         self.djjeck_purge = False
         self.djjeck_cleanup = False
         self.allied_owners = set()
@@ -325,43 +324,8 @@ class Game:
         )
         return r
 
-    def attack_wait_secs(self, ship=None):
-        """Secondi mancanti per avere almeno 1 carica stamina e la frazione di batteria richiesta."""
-        s = ship or self.ship()
-        try:
-            k = self.constants()
-        except ApiError:
-            k = {}
-        max_charges = max(1, int(k.get("ATTACK_CHARGES_MAX", 3)))
-        charge_secs = max(1, int(k.get("ATTACK_CHARGE_SECS", 1200)))
-        energy_frac = float(k.get("ATTACK_ENERGY_BATTERY_FRACTION", 0.5))
-        threshold = (max_charges - 1) * charge_secs
-        stamina_wait = max(0.0, ((s.get("attack_recharged_at") or 0) - threshold) - time.time())
-        cap = s.get("battery_capacity") or 1200
-        e = s.get("energy") or 0
-        need_energy = cap * energy_frac
-        energy_wait = 0.0
-        if e < need_energy:
-            net = max(1, (s.get("generator_production") or 60) - (s.get("energy_consumption_idle") or 30))
-            energy_wait = max(5.0, ((need_energy - e) / net) * 15.0)
-        return max(stamina_wait, energy_wait)
-
-    def wait_attack_ready(self):
-        """Attende finché la nave non ha almeno 1 carica stamina e energia sufficiente; False se interrotta da hook."""
-        logged = False
-        while True:
-            w = self.attack_wait_secs()
-            if w <= 0:
-                return True
-            if self.stamina_wait_hook and w > 10 and self.stamina_wait_hook():
-                return False
-            if not logged:
-                log.info("Attendo ricarica stamina/batteria per attacco (~%.0fs)...", w)
-                logged = True
-            time.sleep(min(w + 0.5, 20.0 if self.stamina_wait_hook else 60.0))
-
     def clear_kio_mfnb(self, pid, max_rounds=8):
-        """Solo per pianeti Kio: abbatte eventuali navi 'MFNB' (con hp > 1) gratuitamente senza attendere stamina."""
+        """Solo per pianeti Kio: abbatte eventuali navi 'MFNB' (con hp > 1) prima della conquista."""
         for _ in range(max_rounds):
             detected = self.detected_ships(pid)
             mfnbs = [
@@ -435,11 +399,11 @@ class Game:
         return True
 
     def conquer(self, pid, retries=12):
-        """Conquista un pianeta; abbatte gratis eventuali navi difensive prima di attendere stamina."""
+        """Conquista un pianeta; gestisce subito eventuali navi difensive rilevate in orbita."""
         undetected = 0
         p_owner = self.planet(pid).get("owner_id")
         for i in range(retries):
-            # Se una nave del proprietario (o djjeck) è già visibile in orbita, gestiscila subito senza aspettare stamina
+            # Se una nave del proprietario (o djjeck) è già visibile in orbita, gestiscila subito
             pre_def = [
                 sh for sh in self.detected_ships(pid)
                 if (sh.get("hp") or 0) > 1 and sh.get("owner_id") in (p_owner, 2)
@@ -448,9 +412,6 @@ class Game:
                 if not self._fight_blocking_ship(pre_def[0], pid):
                     return None
                 continue
-            if not self.wait_attack_ready():
-                log.info("Attesa stamina su %s interrotta per priorità esterna", pid)
-                return None
             try:
                 r = self.c.post(f"/api/planets/{pid}/conquer", {"ship_id": self.ship_id})
                 log.info("Conquista %s: %s (danni %s, round %s)", pid, r.get("message"),
@@ -473,16 +434,6 @@ class Game:
                     undetected = 0
                     if not self._fight_blocking_ship(enemies[0], pid):
                         return None
-                    continue
-                if any(w in msg for w in ("cooldown", "wait", "ready", "stamina", "charge", "energy", "battery")):
-                    w = self.attack_wait_secs()
-                    log.info("Attacco/conquista in ricarica (%s): attendo %.0fs", e.message, max(20.0, w))
-                    if w > 0:
-                        if not self.wait_attack_ready():
-                            log.info("Attesa stamina su %s interrotta per priorità esterna", pid)
-                            return None
-                    else:
-                        time.sleep(20)
                     continue
                 if "damaged" in msg:
                     log.info("Nave danneggiata (%s): riparo e riprovo conquista!", e.message)
