@@ -2,13 +2,14 @@
 import base64
 import json
 import os
+import re
 import time
 from pathlib import Path
 
 from dotenv import load_dotenv
 
 load_dotenv()
-TOKEN_FILE = Path(__file__).resolve().parent.parent / ".token"
+TOKEN_DIR = Path(__file__).resolve().parent.parent
 
 
 def _exp(token):
@@ -31,8 +32,11 @@ class Auth:
             )
         self._token = None
         self.player = None
-        if TOKEN_FILE.exists():
-            self._token = TOKEN_FILE.read_text().strip()
+        # Un token per account: con -u non si riusa mai quello di un altro giocatore
+        safe_user = re.sub(r"[^A-Za-z0-9._-]", "_", self.username).strip(".") or "default"
+        self.token_file = TOKEN_DIR / f".token-{safe_user}"
+        if self.token_file.exists():
+            self._token = self.token_file.read_text().strip()
 
     def invalidate(self):
         self._token = None
@@ -48,6 +52,6 @@ class Auth:
             raise RuntimeError(f"Login fallito: HTTP {r.status_code} {r.text[:200]}")
         data = r.json()
         self._token, self.player = data["token"], data.get("player")
-        TOKEN_FILE.write_text(self._token)
-        os.chmod(TOKEN_FILE, 0o600)
+        self.token_file.write_text(self._token)
+        os.chmod(self.token_file, 0o600)
         return self._token

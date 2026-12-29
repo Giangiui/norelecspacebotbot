@@ -53,7 +53,7 @@ Tutte le impostazioni configurabili tramite `.env` (i flag da riga di comando ha
 | `UPGRADE_MY_PLANETS` | `1` | Se diverso da `0`/`false`/`no`, a fine giro potenzia a livello 5 i propri pianeti ancora sotto livello 5. |
 | `KEEP_KIO_LV0_TRAP` | `1` | Se diverso da `0`/`false`/`no`, quando Kio possiede `>= 2` pianeti conquista prima quelli `lv > 0` per mantenere il suo pianeta `lv=0` come capitale provvisoria (e azzera gratis `MFNB #134` quando si ripara su tale trappola). |
 
-> **Nota autenticazione**: il token JWT ottenuto al login viene salvato localmente in `.token` (`chmod 600`) e riutilizzato finché manca più di 1 ora alla scadenza (rinnovato automaticamente su `401`).
+> **Nota autenticazione**: il token JWT ottenuto al login viene salvato localmente in `.token-<username>`, uno per account (`chmod 600`), e riutilizzato finché manca più di 1 ora alla scadenza (rinnovato automaticamente su `401`).
 
 ---
 
@@ -70,12 +70,12 @@ Cosa fa lo script:
 1. Verifica la presenza di `uv`, `tmux` e del file `.env` (a meno che non venga passato `-u` nei parametri).
 2. Esegue `uv sync --quiet` per allineare le dipendenze.
 3. Se esiste già una sessione `tmux` chiamata `norelecbot`, si riattacca a quella sessione invece di avviarne una seconda.
-4. Altrimenti crea la sessione `norelecbot` in background, inoltra tutti i parametri passati a `uv run python -u -m bot.main ...`, salva l'output su `bot.log` (`tee -a bot.log`) e apre la vista interattiva.
+4. Altrimenti crea la sessione `norelecbot` in background, inoltra tutti i parametri passati a `uv run python -u -m bot.main ...`, salva l'output su `bot.log` (`tee -i -a bot.log`) e apre la vista interattiva.
 
 Gestione sessione `tmux`:
 - **Staccarti lasciando il bot attivo**: `Ctrl+B` poi `D`
 - **Riattaccarti al log in diretta**: `tmux attach -t norelecbot`
-- **Fermare il bot in sicurezza** (attende la fine dell'azione corrente): `Ctrl+C` dentro `tmux`
+- **Fermare il bot in sicurezza** (attende la fine dell'azione corrente): `Ctrl+C` dentro `tmux`; un secondo `Ctrl+C` lo ferma subito
 - **Arresto forzato immediato**: `tmux kill-session -t norelecbot`
 
 ### 2. Avvio diretto (`bot.main` / `norelecbot`)

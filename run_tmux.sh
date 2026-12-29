@@ -32,10 +32,10 @@ ARGS=""
 if [ "$#" -gt 0 ]; then
   ARGS=$(printf '%q ' "$@")
 fi
-CMD="cd $(printf '%q' "$(pwd)") && $(printf '%q' "$UV_BIN") run python -u -m bot.main $ARGS 2>&1 | tee -a bot.log; rc=\${PIPESTATUS[0]}; echo; echo \"[Bot terminato con codice \$rc - premi Invio per chiudere]\"; read -r"
+CMD="cd $(printf '%q' "$(pwd)") && $(printf '%q' "$UV_BIN") run python -u -m bot.main $ARGS 2>&1 | tee -i -a bot.log; rc=\${PIPESTATUS[0]}; echo; echo \"[Bot terminato con codice \$rc - premi Invio per chiudere]\"; read -r"
 tmux new-session -d -s "$SESSION" "bash -lc $(printf '%q' "$CMD")"
 echo "Bot avviato nella sessione tmux '$SESSION'."
 echo "  - Staccati senza fermarlo: Ctrl+B poi D"
 echo "  - Riattaccati in seguito:  tmux attach -t $SESSION"
-echo "  - Ferma il bot:           Ctrl+C dentro tmux (oppure: tmux kill-session -t $SESSION)"
+echo "  - Ferma il bot:           Ctrl+C dentro tmux, di nuovo Ctrl+C per uscire subito (oppure: tmux kill-session -t $SESSION)"
 exec tmux attach -t "$SESSION"

@@ -1,6 +1,6 @@
 # Credenziali, sessioni e profilo browser
 .env
-.token
+.token*
 browser_profile/
 
 # Traffico catturato, log e cache locali
