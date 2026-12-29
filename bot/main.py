@@ -1525,8 +1525,10 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
     game.known_my_planets = my_nodes
     needed_wps = [w for w in desired_wps if w not in saved_wps] if reoptimize_wps else []
     if reoptimize_wps and needed_wps:
-        log.info('Riottimizzazione waypoint attiva: %d nuovi waypoint da sostituire (%s)',
-                 len(needed_wps), needed_wps[:6])
+        if getattr(game, "_last_needed_wps", None) != tuple(needed_wps):
+            log.info('Riottimizzazione waypoint attiva: %d nuovi waypoint da sostituire (%s)',
+                     len(needed_wps), needed_wps[:6])
+            game._last_needed_wps = tuple(needed_wps)
 
     valid_targets = []
     kio_set = set(by_color["kio"])
@@ -1540,7 +1542,16 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
     kio_loot_hits = max(1, int(os.getenv("KIO_LOOT_MAX_HITS", str(KIO_LOOT_MAX_HITS))))
     if camp_kio:
         update_kio_ball_counter(game)
+        hunt_now = False
         if has_priority_kio_hunt(game, sancts):
+            hunt_max_s = float(os.getenv("KIO_HUNT_MAX_SECS", "120"))
+            hunt_now = (not raw_targets) or any(
+                can_reach_kio_fast(game, s, here, node, saved_wps, max_direct_s=hunt_max_s, max_wp_s=hunt_max_s)
+                for _, node in _kio_alive_targets(game, sancts)
+            )
+            if not hunt_now:
+                log.info("Presidio Kio (--camp-kio): MFNB viva ma a >%.0fs: continuo a conquistare, la attacco quando è vicina", hunt_max_s)
+        if hunt_now:
             log.warning("Presidio Kio (--camp-kio): MFNB #134 viva (>1 HP)! Priorità assoluta ad abbatterla!")
             ok_hunt = hunt_kio_6000(
                 game, saved_wps, nav_wps, sources,
@@ -1562,11 +1573,12 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
                 protected_wps=protected_wps, threshold_ratio=kio_loot_ratio, max_hits=kio_loot_hits,
             ):
                 return
+    trap_skipped = 0
     for cand in raw_targets:
         if cand in game.skip or time.time() < game.skip_until.get(cand, 0):
             continue
         if cand in kio_trap_lv0:
-            log.info('Salto %s: trappola Kio lv=0 (conquisto prima i pianeti lv>0)', cand)
+            trap_skipped += 1
             continue
         cand_owner = own_map.get(cand)
         if cand_owner in unattackable:
@@ -1592,6 +1604,8 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
                 continue
         valid_targets.append(cand)
 
+    if trap_skipped:
+        log.info('Trappola Kio lv=0: salto %d pianeti (conquisto prima i pianeti lv>0)', trap_skipped)
     # Priorità: --prioritize-djjeck (tutti i rossi); poi djjeck (>33 -> <=29); poi giro normale con cuscinetto Kio
     tour_candidates = valid_targets
     red_set = set(by_color["red"])
