@@ -504,12 +504,19 @@ def shortest_path_nodes(game, start, goal):
 
 
 def _kio_lv0_trap_nodes(game, kio_ids):
-    """Se Kio ha >=2 pianeti con almeno un lv>0 e uno lv==0, preserva quelli lv==0 come trappola capitale."""
+    """Se Kio ha >=2 pianeti con almeno un lv>0 e uno lv==0, preserva quelli lv==0 come trappola capitale; se restano solo lv==0, preserva 1 solo gray lv==0 finché ci sono altri non-grigi."""
     if len(kio_ids) < 2 or os.getenv("KEEP_KIO_LV0_TRAP", "1").lower() in ("0", "false", "no"):
         return set()
     lv0 = {nid for nid in kio_ids if (game.planet(nid).get("level") or 0) == 0}
     if lv0 and len(lv0) < len(kio_ids):
         return lv0
+    if len(lv0) == len(kio_ids):
+        gray_lv0 = sorted(
+            nid for nid in lv0
+            if game.planet(nid).get("ball_color") == "gray" and not game.planet(nid).get("is_capital")
+        )
+        if 0 < len(gray_lv0) < len(lv0):
+            return {gray_lv0[0]}
     return set()
 
 
@@ -1544,6 +1551,14 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
             go(game, kio_camp_wp, nav_wps, desired_wps=protected_wps,
                reoptimize=reoptimize_wps, protected_wps=protected_wps)
             return
+        if has_kio_loot_raid(
+            game, s, here, saved_wps, sancts, threshold_ratio=kio_loot_ratio
+        ):
+            if raid_kio_loot(
+                game, saved_wps, desired_wps=protected_wps or None,
+                protected_wps=protected_wps, threshold_ratio=kio_loot_ratio, max_hits=kio_loot_hits,
+            ):
+                return
     for cand in raw_targets:
         if cand in game.skip or time.time() < game.skip_until.get(cand, 0):
             continue
@@ -1639,6 +1654,17 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
                              kio_nodes[0], len(valid_targets) - len(far_targets))
                 tour_candidates = far_targets
 
+    if camp_kio and not priority_mode and not help_kio and "kio" in enabled:
+        kio_gray_high = [
+            nid for nid in tour_candidates
+            if nid in kio_set and game.planet(nid).get("ball_color") == "gray"
+            and (game.planet(nid).get("level") or 0) > 0
+        ]
+        if kio_gray_high:
+            tour_candidates = kio_gray_high
+            log.info("Presidio Kio (--camp-kio): priorità ai %d pianeti gray lv>0 di Kio per toglierle le cure rapide!",
+                     len(kio_gray_high))
+
     if help_kio and tour_candidates:
         kio_nodes_hk = [
             sh.get("next_hop_node_id") or sh.get("current_node_id")
@@ -1688,14 +1714,6 @@ def cycle(game, active_targets=("yellow", "kio"), reoptimize_wps=False, prioriti
                           desired_wps=protected_wps or None, protected_wps=protected_wps)
             return
 
-    if not tour_nodes and camp_kio and has_kio_loot_raid(
-        game, s, here, saved_wps, sancts, threshold_ratio=kio_loot_ratio
-    ):
-        raid_kio_loot(
-            game, saved_wps, desired_wps=protected_wps or None,
-            protected_wps=protected_wps, threshold_ratio=kio_loot_ratio, max_hits=kio_loot_hits,
-        )
-        return
     if not tour_nodes and "kio" in enabled and not camp_kio and has_fast_kio_intercept(
         game, s, here, saved_wps, my_nodes, sancts,
         allow_any_target=True, max_direct_s=200.0, max_wp_s=150.0, trap_nodes=kio_all_lv0,
@@ -1916,7 +1934,7 @@ def main():
     parser.add_argument("--prioritize-djjeck", action="store_true",
                         help="Dà priorità assoluta a conquistare tutti i pianeti di djjeck (red) prima di ogni altro target")
     parser.add_argument("--camp-kio", action="store_true",
-                        help="Dedica 1 waypoint su Kio: abbattimento prioritario >1 HP (ricarica/riattacco) e razzia mirata da 3 colpi >75%% a fine giro")
+                        help="Dedica 1 waypoint su Kio: abbattimento prioritario >1 HP (ricarica/riattacco), razzia mirata da 3 colpi >75%% anche durante il tour e priorità ai suoi pianeti gray lv>0")
     parser.add_argument("--downgrade-planets", action="store_true",
                         help="Fa il giro di tutti i pianeti posseduti (più eventuali target -t) e li porta al livello minimo possibile (0)")
     parser.add_argument("--help-kio", action="store_true",
