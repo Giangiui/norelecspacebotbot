@@ -1,4 +1,4 @@
-"""Rinomina i pianeti propri (esclusa la capitale) con gli insulti '[REDACTED]#189 ...' e aggiunge '★ ' ai waypoint.
+"""Rinomina i pianeti propri (esclusa la capitale) con coordinate polari '<DIR>-<DIST> <COMUNE>' (solo nome) e '★ ' ai waypoint.
 
 Se ci sono più pianeti degli insulti base disponibili, numera automaticamente in romano (II, III, ...).
 
@@ -29,12 +29,15 @@ def main():
     game = Game(client)
     mine = game.my_planets()
     wp_nodes = {w["node_id"] for w in game.waypoints()}
-    graph_names = [(n.get("name") or "").strip() for n in game.graph().values() if n.get("name")]
+    g = game.graph()
+    graph_names = [(n.get("name") or "").strip() for n in g.values() if n.get("name")]
+    coords_by_id = {nid: (n.get("x", 0.0), n.get("y", 0.0)) for nid, n in g.items()}
 
     todo, plan = compute_rename_plan(
         mine,
         wp_nodes,
         graph_names=graph_names,
+        coords_by_id=coords_by_id,
         wp_sym=WP_SYM,
         rebalance=args.rebalance,
         force_all=args.all,

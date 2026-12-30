@@ -32,6 +32,13 @@ CAMPANIA_COMUNI = [
     if n.strip()
 ]
 
+CAMPANIA_COMUNI_SOLO_NOME = [
+    n.strip().upper()
+    for block in _BY_PROVINCE.values()
+    for n in block.replace("\n", "").split("|")
+    if n.strip()
+]
+
 
 SHIP_NAMES = [
     "VESUVIO IN ERUZIONE",
@@ -60,6 +67,7 @@ SHIP_NAMES = [
     "PANE E PANELLE 2.0",
 ]
 
+import math
 import random
 import re
 
@@ -426,25 +434,121 @@ def next_insult_name(used_fulls, is_wp=False, wp_sym="★", pool=None):
         num = 2 if num is None else num + 1
 
 
-def compute_rename_plan(mine, wp_nodes, graph_names=None, wp_sym="★", rebalance=False, force_all=False):
-    """Calcola la lista (todo, plan) per rinominare i pianeti fuori formato, con waypoint errato o numerati (II+)."""
+_COMUNI_SOLO_UPPER = {s.upper() for s in CAMPANIA_COMUNI_SOLO_NOME}
+_COMUNI_SOLO_PREFIXES = {s[:k].rstrip() for s in _COMUNI_SOLO_UPPER for k in range(8, len(s) + 1)}
+_POLAR_PREFIX_RE = re.compile(r"^((?:C|N|NE|E|SE|S|SW|W|NW)-\d+)\s+(.+)$")
+
+
+def polar_coord_prefix(x, y):
+    """Restituisce `<DIR>-<DIST>` dal centro (0,0), con +Y=Nord e +X=Est (come mappa WebGL)."""
+    fx = float(x or 0.0)
+    fy = float(y or 0.0)
+    r = int(round(math.hypot(fx, fy)))
+    if r == 0:
+        return "C-0"
+    deg = math.degrees(math.atan2(fy, fx))
+    dirs = ("E", "NE", "N", "NW", "W", "SW", "S", "SE")
+    idx = int(((deg + 22.5) % 360.0) // 45.0)
+    return f"{dirs[idx]}-{r}"
+
+
+def format_coord_name(coord, base, num=None, wp_sym=""):
+    """Formatta `<wp_sym> <coord> <comune> <ROMAN>` rispettando il limite di 32 caratteri."""
+    prefix = f"{wp_sym} " if wp_sym else ""
+    coord_part = f"{coord} " if coord else ""
+    suffix = f" {int_to_roman(num)}" if num is not None else ""
+    max_base = PLANET_NAME_MAX_LEN - len(prefix) - len(coord_part) - len(suffix)
+    return f"{prefix}{coord_part}{base[:max_base].rstrip()}{suffix}"
+
+
+def _extract_comune_base(rest):
+    """Estrae `(base_comune, roman_level)` se `rest` è un comune campano valido (eventualmente troncato/romano)."""
+    upper = (rest or "").strip().upper()
+    if upper in _COMUNI_SOLO_UPPER or (len(upper) >= 8 and upper in _COMUNI_SOLO_PREFIXES):
+        return upper, 1
+    m = _ROMAN_INSULT_RE.match(upper)
+    if not m:
+        return None, None
+    val = _roman_to_int(m.group(2))
+    if val is None or val < 2:
+        return None, None
+    base_part = m.group(1).strip()
+    if base_part in _COMUNI_SOLO_UPPER or (len(base_part) >= 8 and base_part in _COMUNI_SOLO_PREFIXES):
+        return base_part, val
+    return None, None
+
+
+def coord_roman_level(clean_name, expected_coord=None):
+    """Restituisce 1 per `<COORD> <COMUNE>` valido, >=2 per suffisso romano, oppure None se non conforme."""
+    upper = (clean_name or "").strip().upper()
+    m = _POLAR_PREFIX_RE.match(upper)
+    if not m:
+        return None
+    coord_part, rest = m.group(1), m.group(2)
+    if expected_coord and coord_part != expected_coord.upper():
+        return None
+    _, lvl = _extract_comune_base(rest)
+    return lvl
+
+
+def next_coord_name(used_fulls, coord, is_wp=False, wp_sym="★", pool=None, used_bases=None):
+    """Sceglie `<COORD> <COMUNE>` (preferendo comuni non ancora usati), con numero romano solo se serve."""
+    candidates = list(pool or CAMPANIA_COMUNI_SOLO_NOME)
+    random.shuffle(candidates)
+    if used_bases:
+        fresh = [c for c in candidates if c.upper() not in used_bases]
+        reused = [c for c in candidates if c.upper() in used_bases]
+        ordered = fresh + reused
+    else:
+        ordered = candidates
+    num = None
+    while True:
+        for base in ordered:
+            plain = format_coord_name(coord, base, num=num, wp_sym="")
+            starred = format_coord_name(coord, base, num=num, wp_sym=wp_sym) if wp_sym else plain
+            if plain.upper() not in used_fulls and starred.upper() not in used_fulls:
+                used_fulls.add(plain.upper())
+                used_fulls.add(starred.upper())
+                if used_bases is not None:
+                    used_bases.add(base.upper())
+                return starred if (is_wp and wp_sym) else plain
+        num = 2 if num is None else num + 1
+
+
+def compute_rename_plan(mine, wp_nodes, graph_names=None, coords_by_id=None, wp_sym="★", rebalance=False, force_all=False):
+    """Calcola la lista (todo, plan) per rinominare i pianeti in `<DIR>-<DIST> <COMUNE>` (capitale esclusa)."""
     used_fulls = {
         (name or "").strip().upper()
         for name in (graph_names or ())
         if (name or "").strip()
     }
+    used_bases = set()
+
+    def _coord_for(pid, p):
+        if coords_by_id and pid in coords_by_id:
+            cx, cy = coords_by_id[pid]
+        else:
+            cx, cy = p.get("x", 0.0), p.get("y", 0.0)
+        return polar_coord_prefix(cx, cy)
+
     for p in mine.values():
         raw = (p.get("name") or "").strip()
         if not raw:
             continue
         used_fulls.add(raw.upper())
         clean = strip_waypoint_symbol(raw, wp_sym)
-        lvl = insult_roman_level(clean)
+        coord = _coord_for(p["node_id"], p)
+        lvl = coord_roman_level(clean, expected_coord=coord)
         keep_base = lvl is not None and not force_all and not (rebalance and lvl >= 2)
         if keep_base or p.get("is_capital"):
             used_fulls.add(clean.upper())
             if wp_sym:
                 used_fulls.add(format_insult_name(clean, wp_sym=wp_sym).upper())
+            m = _POLAR_PREFIX_RE.match(clean.upper())
+            if m:
+                b, _ = _extract_comune_base(m.group(2))
+                if b:
+                    used_bases.add(b)
 
     todo = []
     replace_ids = set()
@@ -454,7 +558,8 @@ def compute_rename_plan(mine, wp_nodes, graph_names=None, wp_sym="★", rebalanc
         pid = p["node_id"]
         old = (p.get("name") or "").strip()
         clean = strip_waypoint_symbol(old, wp_sym)
-        lvl = insult_roman_level(clean)
+        coord = _coord_for(pid, p)
+        lvl = coord_roman_level(clean, expected_coord=coord)
         is_wp = pid in wp_nodes
         has_sym = bool(wp_sym and old.startswith(wp_sym))
         needs_replace = (lvl is None) or force_all or (rebalance and lvl >= 2)
@@ -468,13 +573,16 @@ def compute_rename_plan(mine, wp_nodes, graph_names=None, wp_sym="★", rebalanc
         pid = p["node_id"]
         old = (p.get("name") or "").strip()
         clean = strip_waypoint_symbol(old, wp_sym)
+        coord = _coord_for(pid, p)
         is_wp = pid in wp_nodes
         if pid not in replace_ids:
             target = format_insult_name(clean, wp_sym=wp_sym if is_wp else "")
             plan[pid] = target
             used_fulls.add(target.upper())
         else:
-            plan[pid] = next_insult_name(used_fulls, is_wp=is_wp, wp_sym=wp_sym)
+            plan[pid] = next_coord_name(
+                used_fulls, coord, is_wp=is_wp, wp_sym=wp_sym, used_bases=used_bases,
+            )
 
     return todo, plan
 

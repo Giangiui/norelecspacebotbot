@@ -91,7 +91,7 @@ uv run norelecbot [OPZIONI...]
 
 ### 3. Utility di rinomina pianeti (`rename_planets.py`)
 
-Rinomina i pianeti propri (senza mai toccare la capitale) con nomi unici dal pool `[REDACTED]#189 <INSULTO>` (max 32 caratteri), anteponendo `★ ` ai nodi che risultano waypoint salvati e aggiungendo numeri romani (`II`, `III`, ...) se il dizionario base è esaurito.
+Rinomina i pianeti propri (senza mai toccare la capitale) con coordinate polari dal centro `<DIR>-<DIST> <COMUNE>` usando i soli nomi dei comuni campani (senza provincia, max 32 caratteri), anteponendo `★ ` ai nodi waypoint e aggiungendo numeri romani (`II`, `III`, ...) solo in caso di collisioni.
 
 ```bash
 uv run python rename_planets.py [OPZIONI...]

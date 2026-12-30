@@ -10,9 +10,10 @@ from .names import (
     KIO_INSULTS,
     SHIP_NAMES,
     compute_rename_plan,
+    coord_roman_level,
     format_insult_name,
-    insult_roman_level,
-    next_insult_name,
+    next_coord_name,
+    polar_coord_prefix,
     strip_waypoint_symbol,
 )
 
@@ -560,8 +561,19 @@ class Game:
                 fulls.add(raw)
         return bases, fulls
 
+    def _node_coord(self, pid):
+        if pid is None:
+            return polar_coord_prefix(0.0, 0.0)
+        try:
+            n = self.graph().get(pid)
+        except ApiError:
+            n = None
+        if not n:
+            n = self._planets.get(pid) or {}
+        return polar_coord_prefix(n.get("x", 0.0), n.get("y", 0.0))
+
     def pick_name(self, pid=None):
-        """Sceglie un insulto per [REDACTED]#189, numerando in romano (II, III, ...) se esauriti (★ se waypoint)."""
+        """Sceglie `<DIR>-<DIST> <COMUNE>` (solo nome, senza provincia), `★` se waypoint."""
         _, fulls = self.used_names()
         wp_nodes = set()
         if pid is not None:
@@ -569,8 +581,9 @@ class Game:
                 wp_nodes = {w["node_id"] for w in self.waypoints()}
             except ApiError:
                 pass
-        return next_insult_name(
+        return next_coord_name(
             fulls,
+            self._node_coord(pid),
             is_wp=(pid is not None and pid in wp_nodes),
             wp_sym=WP_SYM,
         )
@@ -600,7 +613,7 @@ class Game:
         return r
 
     def sync_waypoint_star(self, pid, is_wp):
-        """Aggiorna il prefisso ★ (e il formato insulto se serve) su un pianeta proprio, esclusa la capitale."""
+        """Aggiorna il prefisso ★ (e il formato coordinate+comune se serve) su un pianeta proprio, esclusa la capitale."""
         try:
             p = self.planet(pid, refresh=True)
         except ApiError:
@@ -609,12 +622,13 @@ class Game:
             return None
         old = (p.get("name") or "").strip()
         clean = strip_waypoint_symbol(old, WP_SYM)
-        lvl = insult_roman_level(clean)
+        coord = self._node_coord(pid)
+        lvl = coord_roman_level(clean, expected_coord=coord)
         if lvl in (1, 2):
             target = format_insult_name(clean, wp_sym=WP_SYM if is_wp else "")
         else:
             _, fulls = self.used_names()
-            target = next_insult_name(fulls, is_wp=is_wp, wp_sym=WP_SYM)
+            target = next_coord_name(fulls, coord, is_wp=is_wp, wp_sym=WP_SYM)
         if target == old:
             return p
         try:
@@ -624,14 +638,17 @@ class Game:
             return None
 
     def sync_planet_names(self, rebalance=True, force_all=False):
-        """Allinea i pianeti propri (esclusa la capitale) con il rinominatore a insulti [REDACTED]#189."""
+        """Allinea i pianeti propri (esclusa la capitale) con coordinate polari + comuni campani."""
         mine = self.my_planets()
         wp_nodes = {w["node_id"] for w in self.waypoints()}
-        graph_names = [(n.get("name") or "").strip() for n in self.graph().values() if n.get("name")]
+        g = self.graph()
+        graph_names = [(n.get("name") or "").strip() for n in g.values() if n.get("name")]
+        coords_by_id = {nid: (n.get("x", 0.0), n.get("y", 0.0)) for nid, n in g.items()}
         todo, plan = compute_rename_plan(
             mine,
             wp_nodes,
             graph_names=graph_names,
+            coords_by_id=coords_by_id,
             wp_sym=WP_SYM,
             rebalance=rebalance,
             force_all=force_all,
